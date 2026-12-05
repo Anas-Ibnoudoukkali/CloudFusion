@@ -1,0 +1,16 @@
+applicationName: Static Website
+image:
+  repository: ghcr.io/nginx/nginx-unprivileged
+  tag: stable-alpine
+  pullPolicy: Always
+containerPort: 8080
+replicaCount: 1
+healthCheck:
+  path: /
+resources:
+  requests:
+    cpu: 100m
+    memory: 64Mi
+  limits:
+    cpu: 250m
+    memory: 128Mi

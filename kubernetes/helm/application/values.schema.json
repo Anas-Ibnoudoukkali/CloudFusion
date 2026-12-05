@@ -1,0 +1,107 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "CloudFusion application values",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "applicationName", "image", "containerPort", "replicaCount", "resources",
+    "imagePullSecrets", "healthCheck", "readinessProbe", "livenessProbe"
+  ],
+  "properties": {
+    "applicationName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9 ._-]*$"
+    },
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository", "pullPolicy"],
+      "properties": {
+        "repository": {
+          "type": "string",
+          "maxLength": 255,
+          "pattern": "^([a-z0-9]+([.-][a-z0-9]+)*(:[0-9]+)?/)?[a-z0-9]+(([._]|__|-+)[a-z0-9]+)*(/[a-z0-9]+(([._]|__|-+)[a-z0-9]+)*)*$"
+        },
+        "tag": { "type": "string", "pattern": "^([A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?$" },
+        "digest": { "type": "string", "pattern": "^(sha256:[0-9a-f]{64})?$" },
+        "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] }
+      },
+      "oneOf": [
+        {
+          "required": ["tag"],
+          "properties": { "tag": { "minLength": 1 }, "digest": { "maxLength": 0 } }
+        },
+        {
+          "required": ["digest"],
+          "properties": { "tag": { "maxLength": 0 }, "digest": { "minLength": 1 } }
+        }
+      ]
+    },
+    "imagePullSecrets": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+          }
+        }
+      }
+    },
+    "containerPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+    "replicaCount": { "type": "integer", "minimum": 1, "maximum": 10 },
+    "resources": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requests", "limits"],
+      "properties": {
+        "requests": { "$ref": "#/definitions/quantities" },
+        "limits": { "$ref": "#/definitions/quantities" }
+      }
+    },
+    "healthCheck": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "maxLength": 256,
+          "pattern": "^/([A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*)?$",
+          "not": { "pattern": "(^|/)(\\.|\\.\\.|\\.git)(/|$)" }
+        }
+      }
+    },
+    "readinessProbe": { "$ref": "#/definitions/probeTiming" },
+    "livenessProbe": { "$ref": "#/definitions/probeTiming" }
+  },
+  "definitions": {
+    "quantities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cpu", "memory"],
+      "properties": {
+        "cpu": { "type": "string", "pattern": "^[1-9][0-9]{0,3}m?$" },
+        "memory": { "type": "string", "pattern": "^[1-9][0-9]{0,3}(Mi|Gi)$" }
+      }
+    },
+    "probeTiming": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["initialDelaySeconds", "periodSeconds", "timeoutSeconds", "failureThreshold"],
+      "properties": {
+        "initialDelaySeconds": { "type": "integer", "minimum": 0, "maximum": 2147483647 },
+        "periodSeconds": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+        "timeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+        "failureThreshold": { "type": "integer", "minimum": 1, "maximum": 2147483647 }
+      }
+    }
+  }
+}

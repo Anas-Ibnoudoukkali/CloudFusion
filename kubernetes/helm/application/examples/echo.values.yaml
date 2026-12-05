@@ -1,0 +1,15 @@
+applicationName: Echo API
+image:
+  repository: docker.io/hashicorp/http-echo
+  tag: "1.0.0"
+containerPort: 5678
+replicaCount: 2
+healthCheck:
+  path: /health
+resources:
+  requests:
+    cpu: 50m
+    memory: 32Mi
+  limits:
+    cpu: 200m
+    memory: 64Mi

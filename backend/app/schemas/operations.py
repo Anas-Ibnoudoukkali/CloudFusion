@@ -1,0 +1,145 @@
+from datetime import datetime
+from decimal import Decimal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from app.models.status import (
+    CompatibilityStatus, DeploymentStatus, EvaluationStatus, PipelineStatus, PipelineType, Provider,
+)
+from app.schemas.applications import ApplicationConfig
+
+
+class EvaluationCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    application_id: UUID
+    providers: list[Provider] | None = Field(default=None, min_length=1, max_length=2)
+
+    @field_validator("providers")
+    @classmethod
+    def validate_providers(cls, value: list[Provider] | None) -> list[Provider] | None:
+        if value is not None and len(value) != len(set(value)):
+            raise ValueError("Cloud providers must be unique")
+        return value
+
+
+class EvaluationRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    application_id: UUID
+    status: EvaluationStatus
+    providers: list[Provider]
+    configuration_snapshot: ApplicationConfig
+    git_commit: str | None
+    image_digest: str | None
+    created_at: datetime
+    started_at: datetime | None
+    completed_at: datetime | None
+
+
+class CompatibilityDetails(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    required_checks: dict[str, bool] | None = None
+
+
+class PerformanceMetrics(BaseModel):
+    average_response_time_ms: float | None = Field(None, ge=0)
+    p95_latency_ms: float | None = Field(None, ge=0)
+    requests_per_second: float | None = Field(None, ge=0)
+    error_rate: float | None = Field(None, ge=0, le=1)
+
+
+class ResourceMetrics(BaseModel):
+    average_cpu_cores: float | None = Field(None, ge=0)
+    peak_cpu_cores: float | None = Field(None, ge=0)
+    average_memory_bytes: int | None = Field(None, ge=0)
+    peak_memory_bytes: int | None = Field(None, ge=0)
+    cpu_throttled_seconds: float | None = Field(None, ge=0)
+    pod_restarts: int | None = Field(None, ge=0)
+
+
+class InfrastructureDetails(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    provisioning_seconds: float | None = Field(None, ge=0)
+
+
+class PricingAssumptions(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    region: str | None = None
+    currency: str | None = None
+
+
+class EvaluationResultRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    provider: Provider
+    compatibility_status: CompatibilityStatus
+    compatibility_details: CompatibilityDetails | None
+    performance_metrics: PerformanceMetrics | None
+    resource_metrics: ResourceMetrics | None
+    infrastructure_details: InfrastructureDetails | None
+    estimated_cost: Decimal | None
+    pricing_assumptions: PricingAssumptions | None
+    errors: list[str] | None
+    created_at: datetime
+
+
+class EvaluationReport(EvaluationRead):
+    results: list[EvaluationResultRead]
+
+
+class DeploymentCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    application_id: UUID
+    evaluation_id: UUID
+    provider: Provider
+
+
+class DeploymentRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    application_id: UUID
+    evaluation_id: UUID
+    provider: Provider
+    status: DeploymentStatus
+    image_digest: str
+    endpoint_url: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class PipelineRunRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    evaluation_id: UUID | None
+    deployment_id: UUID | None
+    pipeline_type: PipelineType
+    jenkins_build_number: int | None
+    git_commit: str | None
+    image_digest: str | None
+    status: PipelineStatus
+    created_at: datetime
+    started_at: datetime | None
+    completed_at: datetime | None
+
+
+class Counts(BaseModel):
+    total: int
+
+
+class StatusCounts(Counts):
+    by_status: dict[str, int]
+
+
+class Dashboard(BaseModel):
+    applications: Counts
+    evaluations: StatusCounts
+    deployments: StatusCounts

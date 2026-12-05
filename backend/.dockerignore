@@ -1,0 +1,27 @@
+# Include only runtime and migration files.
+**
+!requirements.txt
+!app/
+!app/**
+!alembic/
+!alembic/**
+!alembic.ini
+
+**/__pycache__
+**/*.py[cod]
+**/.venv
+**/venv
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+**/.env*
+**/.aws
+**/.oci
+**/.git
+**/.ssh
+**/secrets
+**/credentials.json
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx

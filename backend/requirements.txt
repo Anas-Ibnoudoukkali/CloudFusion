@@ -1,0 +1,9 @@
+fastapi>=0.165.0
+pydantic-settings
+uvicorn
+pytest
+httpx2
+SQLAlchemy>=2,<3
+psycopg[binary]>=3,<4
+alembic
+PyYAML

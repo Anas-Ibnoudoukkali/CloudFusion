@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "application.fullname" . }}
+  labels:
+    {{- include "application.labels" . | nindent 4 }}
+  annotations:
+    cloudfusion.io/application-name: {{ .Values.applicationName | quote }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "application.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      protocol: TCP
+      port: {{ .Values.containerPort }}
+      targetPort: http

@@ -1,0 +1,6 @@
+Application {{ .Values.applicationName }} has a ClusterIP Service named {{ include "application.fullname" . }}.
+
+To check the service from your machine, run:
+  kubectl --namespace {{ .Release.Namespace }} port-forward service/{{ include "application.fullname" . }} 18080:{{ .Values.containerPort }}
+
+Then request http://127.0.0.1:18080{{ .Values.healthCheck.path }}.

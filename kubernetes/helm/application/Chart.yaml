@@ -1,0 +1,5 @@
+apiVersion: v2
+name: application
+description: CloudFusion workload chart for stateless HTTP applications
+type: application
+version: 0.1.0
