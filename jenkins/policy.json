@@ -1,0 +1,10 @@
+{
+  "trusted_repositories": [
+    "https://github.com/Anas-Ibnoudoukkali/-cloudfusion-nginx-demo.git"
+  ],
+  "ghcr_owner": "anas-ibnoudoukkali",
+  "provider_contexts": {
+    "AWS": "kind-cloudfusion-aws-test",
+    "OCI": "kind-cloudfusion-oci"
+  }
+}

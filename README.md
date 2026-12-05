@@ -118,6 +118,10 @@ See the [application chart guide](kubernetes/helm/application/README.md) for Clo
 
 See the [namespace and quota guide](kubernetes/policies/README.md) for lifecycle, rollout headroom, NetworkPolicy prerequisites, and a manual Kind test using the application chart.
 
+## Jenkins application pipelines
+
+See the [build, publish, and deployment runbook](docs/jenkins-application-pipelines.md) for the operator policy, credentials, job setup, and manual validation.
+
 ## Development status
 
 Phase 3 covers the web platform, including the containerized frontend, FastAPI, and PostgreSQL. Jenkins pipeline integration and cloud provisioning are planned for later tasks.
