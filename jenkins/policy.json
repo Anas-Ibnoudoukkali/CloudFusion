@@ -1,6 +1,6 @@
 {
   "trusted_repositories": [
-    "https://github.com/Anas-Ibnoudoukkali/-cloudfusion-nginx-demo.git"
+    "https://github.com/Anas-Ibnoudoukkali/cloudfusion-nginx-demo.git"
   ],
   "ghcr_owner": "anas-ibnoudoukkali",
   "provider_contexts": {
