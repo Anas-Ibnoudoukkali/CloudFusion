@@ -43,10 +43,32 @@ it('renders the actual pending stage and leaves other stages unconfirmed', async
   })
   renderApp(`/evaluations/${evaluationId}`)
   expect(await screen.findByRole('heading', { name: `${config.name} evaluation` })).toBeVisible()
-  expect(screen.getByText(/evaluations remain pending until Jenkins/i)).toBeVisible()
+  expect(screen.getByText(/saved and waiting for execution/i)).toBeVisible()
   const current = screen.getByText('Current stage').closest('li')
   expect(current).toHaveAttribute('aria-current', 'step')
   expect(current).toHaveTextContent('Pending')
   expect(screen.getByText('Building').closest('li')).not.toHaveAttribute('aria-current')
   expect(screen.getByRole('link', { name: 'Open comparison report' })).toHaveAttribute('href', `/reports/${evaluationId}`)
+})
+
+it('loads persisted preparation outcomes and keeps benchmark results pending after refresh', async () => {
+  const ready = { ...evaluation, status: 'INFRASTRUCTURE_READY', providers: ['AWS'] }
+  stubApi({
+    [`/evaluations/${evaluationId}`]: ready,
+    [`/evaluations/${evaluationId}/report`]: { ...ready, results: [{
+      provider: 'AWS', compatibility_status: 'PENDING', performance_metrics: null,
+      preparation: { namespace: 'cf-evaluation-aws-example', status: 'succeeded', readiness_status: 'ready',
+        health_status: 'healthy', rollback_status: 'not_needed' },
+    }] },
+    '/pipeline-runs': [{ id: 'run-12345', evaluation_id: evaluationId, pipeline_type: 'EVALUATION',
+      jenkins_phase: 'PREPARATION', status: 'COMPLETED', jenkins_build_number: 22, created_at: evaluation.created_at }],
+  })
+  const view = renderApp(`/evaluations/${evaluationId}`)
+  expect(await screen.findByText('cf-evaluation-aws-example')).toBeVisible()
+  expect(screen.getByText('Healthy')).toBeVisible()
+  expect(screen.getByText(/benchmark and cost results are pending/i)).toBeVisible()
+  expect(await screen.findByText('#22')).toBeVisible()
+  view.unmount()
+  renderApp(`/evaluations/${evaluationId}`)
+  expect(await screen.findByText('cf-evaluation-aws-example')).toBeVisible()
 })

@@ -112,7 +112,6 @@ export function NewEvaluationPage() {
             {application && <div className="form-wide"><ProviderFields disabled={action.pending} options={application.target_providers} value={selectedProviders}
               onChange={value => { setSelected(value); setProviderError(undefined); action.clearError() }} error={providerError} /></div>}
           </div>
-          <InfoNotice>Requests remain pending until the Jenkins integration is available.</InfoNotice>
           {blocked && !activityError && <InfoNotice>{blocked}</InfoNotice>}
           {Boolean(activityError) && <ErrorNotice error={activityError} retry={() => { evaluations.refresh(); deployments.refresh() }} />}
           {Boolean(action.error) && <ErrorNotice error={action.error} />}
@@ -157,7 +156,7 @@ export function EvaluationDetailPage() {
   const loadRuns = useCallback(async (signal: AbortSignal) => (await api.pipelineRuns(signal)).filter(row => row.evaluation_id === id), [id])
   const evaluation = useResource(id, loadEvaluation, { interval: 8_000, shouldPoll: pollEvaluation })
   const active = Boolean(evaluation.data && isActiveEvaluation(evaluation.data.status))
-  const report = useResource(id, loadReport, { enabled: Boolean(evaluation.data), interval: 8_000, shouldPoll: pollEvaluation })
+  const report = useResource(`${id}/${evaluation.data?.status ?? ''}`, loadReport, { enabled: Boolean(evaluation.data), interval: 8_000, shouldPoll: pollEvaluation })
   const runs = useResource(id, loadRuns, { enabled: Boolean(evaluation.data), interval: active ? 8_000 : undefined })
   const refresh = () => { evaluation.refresh(); report.refresh(); runs.refresh() }
   return <div className="page-stack">
@@ -168,7 +167,13 @@ export function EvaluationDetailPage() {
         {evaluation.data && <ButtonLink to={`/reports/${id}`}>Open comparison report</ButtonLink>}</>} />
     <ResourceView resource={evaluation} label="Loading evaluation">{data => <>
       {data.status === 'PENDING' && <InfoNotice>
-        This request is saved and waiting for execution. Evaluations remain pending until Jenkins is integrated.
+        This request is saved and waiting for execution.
+      </InfoNotice>}
+      {data.status === 'RECONCILIATION_REQUIRED' && <InfoNotice>
+        Jenkins execution needs reconciliation. See the pipeline runs below for details.
+      </InfoNotice>}
+      {data.status === 'INFRASTRUCTURE_READY' && <InfoNotice>
+        The selected providers passed application readiness and HTTP health checks. Benchmark and cost results are pending.
       </InfoNotice>}
       <div className="two-column evaluation-layout">
         <EvaluationTimeline evaluation={data} />
@@ -177,7 +182,8 @@ export function EvaluationDetailPage() {
             ['Evaluation ID', data.id],
             ['Application', <Link className="text-link" to={`/applications/${data.application_id}`}>{data.configuration_snapshot.name}</Link>],
             ['Created', dateLabel(data.created_at)], ['Started', dateLabel(data.started_at)],
-            ['Completed', dateLabel(data.completed_at)], ['Duration', duration(data.started_at, data.completed_at)],
+            [data.status === 'COMPLETED' ? 'Completed' : 'Recorded outcome', dateLabel(data.completed_at)],
+            ['Duration', duration(data.started_at, data.completed_at)],
             ['Git commit', data.git_commit], ['Image digest', data.image_digest],
           ]} />
         </Panel>
@@ -186,9 +192,13 @@ export function EvaluationDetailPage() {
         {providers.map(provider => {
           const row = result.results.find(value => value.provider === provider)
           return <Panel title={<ProviderMark provider={provider} />} key={provider}
-            action={row && <Status value={row.compatibility_status} />}>
+            action={row && <Status value={row.preparation?.status.toUpperCase() ?? row.compatibility_status} />}>
             {row ? <>
               <DataList items={[
+                ['Namespace', row.preparation?.namespace],
+                ['Readiness', row.preparation && humanize(row.preparation.readiness_status)],
+                ['HTTP health', row.preparation && humanize(row.preparation.health_status)],
+                ['Rollback', row.preparation && humanize(row.preparation.rollback_status)],
                 ['Average response time', row.performance_metrics?.average_response_time_ms == null ? undefined : `${numberLabel(row.performance_metrics.average_response_time_ms)} ms`],
                 ['p95 latency', row.performance_metrics?.p95_latency_ms == null ? undefined : `${numberLabel(row.performance_metrics.p95_latency_ms)} ms`],
                 ['Result recorded', dateLabel(row.created_at)],

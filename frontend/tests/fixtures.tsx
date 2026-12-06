@@ -34,13 +34,13 @@ export const report: EvaluationReport = {
     {
       provider: 'AWS', compatibility_status: 'PASSED', compatibility_details: { required_checks: { health_check: true } },
       performance_metrics: { average_response_time_ms: 21, p95_latency_ms: 35, requests_per_second: 200, error_rate: 0 },
-      resource_metrics: null, infrastructure_details: { provisioning_seconds: 30 },
+      resource_metrics: null, infrastructure_details: { provisioning_seconds: 30 }, preparation: null,
       estimated_cost: '0.1250', pricing_assumptions: { region: 'us-east-1', period: 'hour', currency: 'USD' },
       errors: null, created_at: timestamp,
     },
     {
       provider: 'OCI', compatibility_status: 'FAILED', compatibility_details: { required_checks: { health_check: false } },
-      performance_metrics: null, resource_metrics: null, infrastructure_details: null,
+      performance_metrics: null, resource_metrics: null, infrastructure_details: null, preparation: null,
       estimated_cost: null, pricing_assumptions: null, errors: ['Health check failed.'], created_at: timestamp,
     },
   ],

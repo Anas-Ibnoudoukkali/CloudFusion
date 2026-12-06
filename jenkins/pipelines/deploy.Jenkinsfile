@@ -10,6 +10,7 @@ pipeline {
         timeout(time: 35, unit: 'MINUTES')
     }
     parameters {
+        string(name: 'CLOUDFUSION_RUN_ID', defaultValue: '', description: 'Optional FastAPI pipeline run UUID for reconciliation')
         string(name: 'PUBLISH_BUILD_NUMBER', description: 'Build number of cloudfusion-build-publish with a published artifact')
     }
     stages {

@@ -38,9 +38,9 @@ export interface Application extends ApplicationConfig {
 
 export const evaluationStages = [
   'PENDING', 'QUEUED', 'BUILDING', 'PROVISIONING', 'DEPLOYING', 'TESTING',
-  'COLLECTING_METRICS', 'GENERATING_REPORT', 'CLEANING_UP',
+  'COLLECTING_METRICS', 'GENERATING_REPORT', 'CLEANING_UP', 'RECONCILIATION_REQUIRED',
 ] as const
-export const finalEvaluationStatuses = ['COMPLETED', 'PARTIAL', 'FAILED'] as const
+export const finalEvaluationStatuses = ['COMPLETED', 'PARTIAL', 'FAILED', 'INFRASTRUCTURE_READY'] as const
 export const evaluationStatuses = [...evaluationStages, ...finalEvaluationStatuses] as const
 export type EvaluationStatus = (typeof evaluationStatuses)[number]
 
@@ -87,6 +87,15 @@ export interface EvaluationResult {
   performance_metrics: PerformanceMetrics | null
   resource_metrics: ResourceMetrics | null
   infrastructure_details: ({ provisioning_seconds: number | null } & Record<string, unknown>) | null
+  preparation: {
+    namespace: string
+    status: 'succeeded' | 'failed' | 'aborted' | 'not_run'
+    readiness_status: 'not_checked' | 'ready' | 'failed'
+    health_status: 'not_checked' | 'healthy' | 'failed'
+    rollback_status: string
+    started_at: string | null
+    finished_at: string | null
+  } | null
   estimated_cost: string | null
   pricing_assumptions: ({ region: string | null; currency: string | null } & Record<string, unknown>) | null
   errors: string[] | null
@@ -118,14 +127,25 @@ export interface Deployment extends DeploymentCreate {
 
 export interface PipelineRun {
   id: string
+  application_id: string
   evaluation_id: string | null
   deployment_id: string | null
   pipeline_type: 'EVALUATION' | 'DEPLOYMENT' | 'UNDEPLOYMENT'
+  jenkins_phase: 'BUILD' | 'PREPARATION' | null
+  jenkins_job_name: string | null
+  jenkins_queue_id: number | null
   jenkins_build_number: number | null
+  jenkins_result: string | null
+  jenkins_stages: { name: string; status: string }[] | null
   git_commit: string | null
   image_digest: string | null
-  status: 'PENDING' | 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED'
+  image_reference: string | null
+  detail: string | null
+  status: 'PENDING' | 'DISPATCHING' | 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED'
+    | 'ABORTED' | 'TIMED_OUT' | 'RECONCILIATION_REQUIRED'
   created_at: string
+  queued_at: string | null
+  last_synced_at: string | null
   started_at: string | null
   completed_at: string | null
 }

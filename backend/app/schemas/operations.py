@@ -1,11 +1,12 @@
 from datetime import datetime
 from decimal import Decimal
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.models.status import (
-    CompatibilityStatus, DeploymentStatus, EvaluationStatus, PipelineStatus, PipelineType, Provider,
+    CompatibilityStatus, DeploymentStatus, EvaluationStatus, JenkinsPhase, PipelineStatus, PipelineType, Provider,
 )
 from app.schemas.applications import ApplicationConfig
 
@@ -74,6 +75,16 @@ class PricingAssumptions(BaseModel):
     currency: str | None = None
 
 
+class ProviderPreparation(BaseModel):
+    namespace: str
+    status: Literal["succeeded", "failed", "aborted", "not_run"]
+    readiness_status: Literal["not_checked", "ready", "failed"]
+    health_status: Literal["not_checked", "healthy", "failed"]
+    rollback_status: str
+    started_at: datetime | None
+    finished_at: datetime | None
+
+
 class EvaluationResultRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -83,6 +94,7 @@ class EvaluationResultRead(BaseModel):
     performance_metrics: PerformanceMetrics | None
     resource_metrics: ResourceMetrics | None
     infrastructure_details: InfrastructureDetails | None
+    preparation: ProviderPreparation | None
     estimated_cost: Decimal | None
     pricing_assumptions: PricingAssumptions | None
     errors: list[str] | None
@@ -115,18 +127,33 @@ class DeploymentRead(BaseModel):
     updated_at: datetime
 
 
+class JenkinsStageRead(BaseModel):
+    name: str
+    status: str
+
+
 class PipelineRunRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
+    application_id: UUID
     evaluation_id: UUID | None
     deployment_id: UUID | None
     pipeline_type: PipelineType
+    jenkins_phase: JenkinsPhase | None
+    jenkins_job_name: str | None
+    jenkins_queue_id: int | None
     jenkins_build_number: int | None
+    jenkins_result: str | None
+    jenkins_stages: list[JenkinsStageRead] | None
     git_commit: str | None
     image_digest: str | None
+    image_reference: str | None
+    detail: str | None
     status: PipelineStatus
     created_at: datetime
+    queued_at: datetime | None
+    last_synced_at: datetime | None
     started_at: datetime | None
     completed_at: datetime | None
 

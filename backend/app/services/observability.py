@@ -2,7 +2,7 @@ from uuid import UUID
 
 from fastapi import HTTPException
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.models.entities import Application, Deployment, Evaluation, PipelineRun
 from app.models.status import DeploymentStatus, EvaluationStatus
@@ -10,7 +10,8 @@ from app.schemas.operations import Counts, Dashboard, StatusCounts
 
 
 def list_pipeline_runs(session: Session) -> list[PipelineRun]:
-    query = select(PipelineRun).order_by(PipelineRun.created_at.desc(), PipelineRun.id)
+    query = select(PipelineRun).options(selectinload(PipelineRun.evaluation), selectinload(PipelineRun.deployment))
+    query = query.order_by(PipelineRun.created_at.desc(), PipelineRun.id)
     return list(session.scalars(query))
 
 

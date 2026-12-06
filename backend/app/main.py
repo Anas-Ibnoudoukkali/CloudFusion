@@ -1,3 +1,7 @@
+import asyncio
+from contextlib import asynccontextmanager
+from threading import Event
+
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -6,9 +10,35 @@ from sqlalchemy.exc import OperationalError
 
 from app.api.router import router
 from app.core.config import Settings
+from app.db.session import SessionLocal
+from app.services.jenkins import JenkinsClient
+from app.services.jenkins_workflow import JenkinsWorker
 
 settings = Settings()
-app = FastAPI(title="CloudFusion API", version="1.0.0")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings = app.state.settings
+    if not settings.jenkins_enabled:
+        yield
+        return
+    client = JenkinsClient(
+        settings.jenkins_base_url, settings.jenkins_username.get_secret_value(),
+        settings.jenkins_api_token.get_secret_value(), settings.jenkins_request_timeout,
+    )
+    worker = JenkinsWorker(SessionLocal, client, poll_interval=settings.jenkins_poll_interval)
+    stop = Event()
+    task = asyncio.create_task(asyncio.to_thread(worker.run, stop))
+    try:
+        yield
+    finally:
+        stop.set()
+        await task
+
+
+app = FastAPI(title="CloudFusion API", version="1.0.0", lifespan=lifespan)
+app.state.settings = settings
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,

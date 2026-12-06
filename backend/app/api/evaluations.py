@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 
 from app.db.session import DatabaseSession
 from app.schemas.operations import EvaluationCreate, EvaluationRead, EvaluationReport
@@ -10,8 +10,12 @@ router = APIRouter(prefix="/evaluations", tags=["evaluations"])
 
 
 @router.post("", status_code=201, response_model=EvaluationRead)
-def create_evaluation(request: EvaluationCreate, session: DatabaseSession):
-    return evaluations.create_evaluation(session, request)
+def create_evaluation(request: EvaluationCreate, session: DatabaseSession, http_request: Request):
+    settings = http_request.app.state.settings
+    return evaluations.create_evaluation(
+        session, request,
+        jenkins_workflow_timeout=settings.jenkins_workflow_timeout if settings.jenkins_enabled else None,
+    )
 
 
 @router.get("", response_model=list[EvaluationRead])

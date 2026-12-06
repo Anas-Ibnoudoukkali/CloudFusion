@@ -3,7 +3,7 @@ from decimal import Decimal
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
-    CheckConstraint, DateTime, Enum, ForeignKey, Index, Numeric,
+    BigInteger, CheckConstraint, DateTime, Enum, ForeignKey, Index, Numeric,
     String, UniqueConstraint, func, text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -12,7 +12,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base
 from app.models.status import (
     ACTIVE_DEPLOYMENT_STATUSES, ACTIVE_EVALUATION_STATUSES, CompatibilityStatus,
-    DeploymentStatus, EvaluationStatus, PipelineStatus, PipelineType, Provider,
+    DeploymentStatus, EvaluationStatus, JenkinsPhase, PipelineStatus, PipelineType, Provider,
 )
 
 
@@ -112,6 +112,7 @@ class EvaluationResult(CreatedAt, Base):
     performance_metrics: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     resource_metrics: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     infrastructure_details: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    preparation: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     estimated_cost: Mapped[Decimal | None] = mapped_column(Numeric(14, 4))
     pricing_assumptions: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     errors: Mapped[list[str] | None] = mapped_column(JSONB(none_as_null=True))
@@ -161,6 +162,8 @@ class PipelineRun(RunTimestamps, Base):
             name="target_matches_type",
         ),
         CheckConstraint("jenkins_build_number > 0", name="positive_build_number"),
+        UniqueConstraint("evaluation_id", "jenkins_phase"),
+        Index("ix_pipeline_runs_jenkins_due", "next_poll_at", postgresql_where=text("jenkins_phase IS NOT NULL")),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
@@ -172,6 +175,21 @@ class PipelineRun(RunTimestamps, Base):
     )
     pipeline_type: Mapped[PipelineType] = mapped_column(status_column(PipelineType, "pipeline_type"))
     jenkins_build_number: Mapped[int | None]
+    jenkins_phase: Mapped[JenkinsPhase | None] = mapped_column(status_column(JenkinsPhase, "jenkins_phase"))
+    jenkins_job_name: Mapped[str | None] = mapped_column(String(64))
+    jenkins_queue_id: Mapped[int | None] = mapped_column(BigInteger)
+    jenkins_result: Mapped[str | None] = mapped_column(String(16))
+    jenkins_stages: Mapped[list | None] = mapped_column(JSONB(none_as_null=True))
+    queued_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    detail: Mapped[str | None] = mapped_column(String(255))
+    image_reference: Mapped[str | None] = mapped_column(String(255))
+    validated_artifact: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    next_poll_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lease_token: Mapped[UUID | None]
+    poll_failures: Mapped[int] = mapped_column(server_default="0")
     git_commit: Mapped[str | None] = mapped_column(String(64))
     image_digest: Mapped[str | None] = mapped_column(String(71))
     status: Mapped[PipelineStatus] = mapped_column(
@@ -180,3 +198,8 @@ class PipelineRun(RunTimestamps, Base):
 
     evaluation: Mapped[Evaluation | None] = relationship(back_populates="pipeline_runs")
     deployment: Mapped[Deployment | None] = relationship(back_populates="pipeline_runs")
+
+    @property
+    def application_id(self) -> UUID:
+        operation = self.evaluation if self.evaluation_id else self.deployment
+        return operation.application_id

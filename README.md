@@ -126,6 +126,10 @@ See the [build, publish, and deployment runbook](docs/jenkins-application-pipeli
 
 See the [infrastructure pipeline runbook](docs/jenkins-infrastructure.md) for Terraform planning, separate approvals, and future AWS and OCI backend setup.
 
+## Jenkins evaluation preparation
+
+FastAPI can dispatch the application jobs and persist their progress and provider health results. Follow the [integration runbook](docs/jenkins-evaluation-integration.md) for the Jenkins service identity, private Compose network, migration, and manual checks.
+
 ## Development status
 
-Phase 3 covers the web platform, including the containerized frontend, FastAPI, and PostgreSQL. Jenkins pipeline integration and cloud provisioning are planned for later tasks.
+The containerized web platform supports application registration and Jenkins-backed evaluation preparation. Live workflow validation, benchmarking, and cloud provisioning are upcoming tasks.

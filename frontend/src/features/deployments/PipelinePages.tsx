@@ -7,7 +7,7 @@ import { RunTable } from '../../components/ui/RunTable'
 import { useResource } from '../../hooks/useResource'
 import { dateLabel, duration, humanize, shortId } from '../../utils/format'
 
-const isActiveRun = (run: PipelineRun) => ['PENDING', 'QUEUED', 'RUNNING'].includes(run.status)
+const isActiveRun = (run: PipelineRun) => ['PENDING', 'DISPATCHING', 'QUEUED', 'RUNNING', 'RECONCILIATION_REQUIRED'].includes(run.status)
 const hasActiveRuns = (runs: PipelineRun[]) => runs.some(isActiveRun)
 
 export function PipelineRunsPage() {
@@ -26,16 +26,18 @@ export function PipelineDetailPage() {
   const load = useCallback((signal: AbortSignal) => api.pipelineRun(id, signal), [id])
   const run = useResource(id, load, { interval: 10_000, shouldPoll: isActiveRun })
   return <div className="page-stack">
-    <PageHeader title={run.data ? `${humanize(run.data.pipeline_type)} pipeline` : 'Pipeline run'}
+    <PageHeader title={run.data ? `${humanize(run.data.jenkins_phase ?? run.data.pipeline_type)} pipeline` : 'Pipeline run'}
       label={<span className="font-mono">{shortId(id)}</span>}
       actions={<RefreshButton refresh={run.refresh} pending={run.pending} />} />
     <ResourceView resource={run}>{data => <>
-      {data.status === 'PENDING' && data.jenkins_build_number === null && <InfoNotice>
-        This request is waiting for execution. Jenkins integration is planned for a later phase.
-      </InfoNotice>}
+      {data.detail && <InfoNotice>{data.detail}</InfoNotice>}
+      {data.status === 'PENDING' && <InfoNotice>This request is saved and waiting for execution.</InfoNotice>}
       <Panel title="Execution details" action={<Status value={data.status} />}>
         <DataList items={[
           ['Run ID', data.id], ['Jenkins build', data.jenkins_build_number == null ? '—' : `#${data.jenkins_build_number}`],
+          ['Jenkins job', data.jenkins_job_name], ['Jenkins queue item', data.jenkins_queue_id?.toString()],
+          ['Jenkins result', data.jenkins_result], ['Queued', dateLabel(data.queued_at)],
+          ['Last synchronized', dateLabel(data.last_synced_at)], ['Immutable image', data.image_reference],
           ['Created', dateLabel(data.created_at)], ['Started', dateLabel(data.started_at)],
           ['Completed', dateLabel(data.completed_at)], ['Duration', duration(data.started_at, data.completed_at)],
           ['Git commit', data.git_commit], ['Image digest', data.image_digest],
@@ -44,6 +46,9 @@ export function PipelineDetailPage() {
             : ['Deployment', data.deployment_id && <Link className="text-link" to={`/deployments/${data.deployment_id}`}>{shortId(data.deployment_id)}</Link>],
         ]} />
       </Panel>
+      {!!data.jenkins_stages?.length && <Panel title="Jenkins stages">
+        <DataList items={data.jenkins_stages.map(stage => [stage.name, <Status value={stage.status} />])} />
+      </Panel>}
     </>}</ResourceView>
   </div>
 }
