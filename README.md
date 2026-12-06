@@ -122,6 +122,10 @@ See the [namespace and quota guide](kubernetes/policies/README.md) for lifecycle
 
 See the [build, publish, and deployment runbook](docs/jenkins-application-pipelines.md) for the operator policy, credentials, job setup, and manual validation.
 
+## Jenkins infrastructure CI/CD
+
+See the [infrastructure pipeline runbook](docs/jenkins-infrastructure.md) for Terraform planning, separate approvals, and future AWS and OCI backend setup.
+
 ## Development status
 
 Phase 3 covers the web platform, including the containerized frontend, FastAPI, and PostgreSQL. Jenkins pipeline integration and cloud provisioning are planned for later tasks.

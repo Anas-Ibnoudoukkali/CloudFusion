@@ -1,0 +1,4 @@
+{
+  "AWS": {"root": "infrastructure/terraform/aws", "backend": "s3"},
+  "OCI": {"root": "infrastructure/terraform/oci", "backend": "oci"}
+}
