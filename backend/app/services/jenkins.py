@@ -18,12 +18,15 @@ MAX_BODY = 256 * 1024
 RESULTS = ("SUCCESS", "FAILURE", "UNSTABLE", "ABORTED", "NOT_BUILT")
 STAGE_NAMES = (
     "Validate configuration", "Clone repository", "Build image", "Test HTTP application",
-    "Publish immutable image", "Load trusted build artifact", "Deploy to selected providers",
+    "Publish immutable image", "Load trusted build artifact", "Deploy to selected providers", "Deploy application",
 )
 STAGE_STATES = (*RESULTS, "IN_PROGRESS", "PAUSED_PENDING_INPUT", "NOT_EXECUTED")
 BUILD_TREE = "number,queueId,building,result,timestamp,actions[parameters[name,value]]"
 QUEUE_TREE = "id,cancelled,task[name,url],executable[number],actions[parameters[name,value]]"
 DETAILS = {
+    "cloud_unavailable": "Cloud infrastructure is not configured or ready for the selected providers.",
+    "local_unavailable": "The configured local Kind cluster is not ready or reachable from Jenkins.",
+    "legacy": "This run predates execution modes. Submit a new validation after it finishes.",
     "access": "Jenkins denied access. Check the service identity and job permissions.",
     "not_found": "The Jenkins job, execution or artifact was not found.",
     "unavailable": "Jenkins is unavailable. Status synchronization will retry.",

@@ -1,6 +1,6 @@
 import { ChartNoAxesCombined, CloudUpload } from 'lucide-react'
 import { lazy, Suspense, useCallback, useId, useState, type FormEvent } from 'react'
-import { Link, useNavigate, useParams } from 'react-router'
+import { Link, Navigate, useNavigate, useParams } from 'react-router'
 import { api } from '../../api/client'
 import { providers, type EvaluationReport, type Provider } from '../../api/contracts'
 import { ConfirmDialog } from '../../components/ui/ConfirmDialog'
@@ -21,7 +21,9 @@ export function ReportsPage() {
     <PageHeader title="Comparison reports" description="Inspect provider compatibility, performance, resource use and estimated infrastructure costs."
       actions={<RefreshButton refresh={evaluations.refresh} pending={evaluations.pending} />} />
     <Panel title="Evaluation reports">
-      <ResourceView resource={evaluations} label="Loading report index">{rows => !rows.length
+      <ResourceView resource={evaluations} label="Loading report index">{data => {
+        const rows = data.filter(row => row.execution_mode !== 'LOCAL')
+        return !rows.length
         ? <EmptyState icon={<ChartNoAxesCombined size={22} />} title="No reports yet"
           action={<ButtonLink to="/evaluations">View evaluations</ButtonLink>}>
           Provider results appear in comparison reports as evaluations produce measurements.
@@ -30,11 +32,12 @@ export function ReportsPage() {
           {rows.map(row => <tr key={row.id}>
             <td><Link className="table-link" to={`/applications/${row.application_id}`}>{row.configuration_snapshot.name}</Link></td>
             <td><Link className="table-link font-mono" to={`/evaluations/${row.id}`} title={row.id}>{shortId(row.id)}</Link></td>
-            <td><ProviderList values={row.providers} /></td><td><Status value={row.status} /></td>
+            <td><ProviderList values={row.providers} />{row.execution_mode == null && <small className="cell-secondary">Historical</small>}</td><td><Status value={row.status} /></td>
             <td className="font-mono">{dateLabel(row.created_at)}</td>
             <td><Link className="text-link" to={`/reports/${row.id}`}>Open report</Link></td>
           </tr>)}
-        </Table>}</ResourceView>
+        </Table>
+      }}</ResourceView>
     </Panel>
   </div>
 }
@@ -110,6 +113,7 @@ export function ReportDetailPage() {
   const { id = '' } = useParams()
   const load = useCallback((signal: AbortSignal) => api.evaluationReport(id, signal), [id])
   const report = useResource(id, load, { interval: 10_000, shouldPoll: pollReport })
+  if (report.data?.execution_mode === 'LOCAL') return <Navigate replace to={`/evaluations/${id}`} />
   return <div className="page-stack report-page">
     <PageHeader title={report.data ? `${report.data.configuration_snapshot.name} comparison` : 'Comparison report'}
       label={<span className="font-mono">Benchmark / {shortId(id)}</span>}
@@ -125,6 +129,7 @@ export function ReportDetailPage() {
           ['Providers', <ProviderList values={data.providers} />], ['Outcome', <Status value={data.status} />],
         ]} />
       </section>
+      {data.execution_mode == null && <InfoNotice>This historical comparison predates explicit cloud target verification.</InfoNotice>}
       {data.status === 'PENDING' && <InfoNotice>The request is waiting for Jenkins execution. Measurements will appear when the pipeline records them.</InfoNotice>}
       {data.status === 'FAILED' && <InfoNotice>The evaluation failed. The report includes any measurements and errors the API recorded.</InfoNotice>}
       {data.status === 'PARTIAL' && <InfoNotice>The evaluation completed with a partial outcome. Review each provider’s checks and available measurements.</InfoNotice>}

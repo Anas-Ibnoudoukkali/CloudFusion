@@ -6,6 +6,11 @@ class Provider(StrEnum):
     OCI = "OCI"
 
 
+class ExecutionMode(StrEnum):
+    LOCAL = "LOCAL"
+    CLOUD = "CLOUD"
+
+
 class EvaluationStatus(StrEnum):
     PENDING = "PENDING"
     QUEUED = "QUEUED"
@@ -18,6 +23,7 @@ class EvaluationStatus(StrEnum):
     CLEANING_UP = "CLEANING_UP"
     RECONCILIATION_REQUIRED = "RECONCILIATION_REQUIRED"
     INFRASTRUCTURE_READY = "INFRASTRUCTURE_READY"
+    LOCAL_VALIDATED = "LOCAL_VALIDATED"
     COMPLETED = "COMPLETED"
     PARTIAL = "PARTIAL"
     FAILED = "FAILED"
@@ -25,7 +31,7 @@ class EvaluationStatus(StrEnum):
 
 FINAL_EVALUATION_STATUSES = (
     EvaluationStatus.COMPLETED, EvaluationStatus.PARTIAL, EvaluationStatus.FAILED,
-    EvaluationStatus.INFRASTRUCTURE_READY,
+    EvaluationStatus.INFRASTRUCTURE_READY, EvaluationStatus.LOCAL_VALIDATED,
 )
 ACTIVE_EVALUATION_STATUSES = tuple(
     status for status in EvaluationStatus if status not in FINAL_EVALUATION_STATUSES

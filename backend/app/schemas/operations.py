@@ -3,10 +3,10 @@ from decimal import Decimal
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models.status import (
-    CompatibilityStatus, DeploymentStatus, EvaluationStatus, JenkinsPhase, PipelineStatus, PipelineType, Provider,
+    CompatibilityStatus, DeploymentStatus, EvaluationStatus, ExecutionMode, JenkinsPhase, PipelineStatus, PipelineType, Provider,
 )
 from app.schemas.applications import ApplicationConfig
 
@@ -15,7 +15,14 @@ class EvaluationCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     application_id: UUID
+    execution_mode: ExecutionMode = ExecutionMode.LOCAL
     providers: list[Provider] | None = Field(default=None, min_length=1, max_length=2)
+
+    @model_validator(mode="after")
+    def validate_local_scope(self):
+        if self.execution_mode == ExecutionMode.LOCAL and self.providers is not None:
+            raise ValueError("Provider selection is available only in CLOUD mode")
+        return self
 
     @field_validator("providers")
     @classmethod
@@ -31,6 +38,7 @@ class EvaluationRead(BaseModel):
     id: UUID
     application_id: UUID
     status: EvaluationStatus
+    execution_mode: ExecutionMode | None
     providers: list[Provider]
     configuration_snapshot: ApplicationConfig
     git_commit: str | None
@@ -85,6 +93,10 @@ class ProviderPreparation(BaseModel):
     finished_at: datetime | None
 
 
+class LocalPreparation(ProviderPreparation):
+    failure_stage: str | None = None
+
+
 class EvaluationResultRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -103,6 +115,7 @@ class EvaluationResultRead(BaseModel):
 
 class EvaluationReport(EvaluationRead):
     results: list[EvaluationResultRead]
+    local_preparation: LocalPreparation | None
 
 
 class DeploymentCreate(BaseModel):

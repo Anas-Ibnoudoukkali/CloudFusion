@@ -15,6 +15,7 @@ def create_evaluation(request: EvaluationCreate, session: DatabaseSession, http_
     return evaluations.create_evaluation(
         session, request,
         jenkins_workflow_timeout=settings.jenkins_workflow_timeout if settings.jenkins_enabled else None,
+        cloud_enabled=settings.jenkins_cloud_enabled,
     )
 
 

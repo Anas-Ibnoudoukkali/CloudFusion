@@ -11,7 +11,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import selectinload
 
 from app.models.entities import Evaluation, PipelineRun
-from app.models.status import EvaluationStatus, JenkinsPhase, PipelineStatus, PipelineType, Provider
+from app.models.status import EvaluationStatus, ExecutionMode, JenkinsPhase, PipelineStatus, PipelineType, Provider
 from app.services.jenkins import (
     BUILD_JOB, DEPLOY_JOB, DETAILS, RUN_PARAMETER, Build, Execution, JenkinsError,
 )
@@ -45,6 +45,7 @@ class Claim:
     phase: JenkinsPhase
     application_id: UUID
     evaluation_id: UUID
+    mode: ExecutionMode | None
     providers: tuple[Provider, ...]
     configuration: dict
     queue_id: int | None
@@ -65,11 +66,12 @@ class Observation:
 
 
 class JenkinsWorker:
-    def __init__(self, sessions, client, *, poll_interval, clock=now_utc):
+    def __init__(self, sessions, client, *, poll_interval, cloud_enabled=False, clock=now_utc):
         self.sessions = sessions
         self.client = client
         self.interval = poll_interval
         self.clock = clock
+        self.cloud_enabled = cloud_enabled
         # One iteration can make several bounded HTTP reads with a single retry each.
         self.lease_duration = timedelta(seconds=30 + 12 * client.timeout)
 
@@ -94,7 +96,9 @@ class JenkinsWorker:
                 run.status = PipelineStatus.DISPATCHING
             evaluation = session.get(Evaluation, run.evaluation_id, options=[selectinload(Evaluation.results)])
             providers = tuple(evaluation.providers)
-            config = evaluation.configuration_snapshot | {"target_providers": [str(p) for p in providers]}
+            config = evaluation.configuration_snapshot
+            if evaluation.execution_mode != ExecutionMode.LOCAL:
+                config = config | {"target_providers": [str(p) for p in providers]}
             published = None
             if run.jenkins_phase == JenkinsPhase.PREPARATION:
                 published = session.scalar(select(PipelineRun.validated_artifact).where(
@@ -103,10 +107,15 @@ class JenkinsWorker:
                 ))
             return Claim(
                 run.id, token, previous, deadline, run.jenkins_phase, evaluation.application_id, evaluation.id,
-                providers, config, run.jenkins_queue_id, run.jenkins_build_number, published, run.jenkins_result,
+                evaluation.execution_mode, providers, config, run.jenkins_queue_id, run.jenkins_build_number,
+                published, run.jenkins_result,
             )
 
     def dispatch(self, claim, job):
+        if claim.mode is None:
+            return Observation(PipelineStatus.FAILED, "legacy")
+        if claim.mode == ExecutionMode.CLOUD and not self.cloud_enabled:
+            return Observation(PipelineStatus.FAILED, "cloud_unavailable")
         parameters = {RUN_PARAMETER: str(claim.id)}
         if claim.phase == JenkinsPhase.BUILD:
             parameters.update(
@@ -115,6 +124,7 @@ class JenkinsWorker:
             )
         elif claim.published:
             parameters["PUBLISH_BUILD_NUMBER"] = str(claim.published["build_number"])
+            parameters["EXECUTION_MODE"] = claim.mode.value
         else:
             return Observation(PipelineStatus.FAILED, "artifact")
 
@@ -164,7 +174,8 @@ class JenkinsWorker:
                     artifact = build_artifact(data, configuration=claim.configuration, number=build.number, **identity)
                 elif claim.published:
                     artifact = deployment_artifact(
-                        data, providers=claim.providers, published=claim.published, jenkins_result=build.result, **identity,
+                        data, mode=claim.mode, providers=claim.providers, published=claim.published,
+                        jenkins_result=build.result, **identity,
                     )
                 else:
                     raise JenkinsError("artifact")
@@ -175,8 +186,8 @@ class JenkinsWorker:
                     status = PipelineStatus.FAILED
                 if code is None or error.code != "not_found":
                     code = "artifact"
-        if artifact and artifact["status"] == "partial":
-            code = "partial"
+        if artifact:
+            code = "partial" if artifact["status"] == "partial" else artifact.get("error_code") or code
         return Observation(status, code, execution=execution, build=build, stages=stages, artifact=artifact)
 
     def observe(self, claim):
@@ -254,7 +265,9 @@ class JenkinsWorker:
                 run.git_commit = evaluation.git_commit = observation.artifact["commit_sha"]
                 run.image_digest = evaluation.image_digest = observation.artifact["image_digest"]
                 run.image_reference = observation.artifact["image_reference"]
-                if now < claim.deadline:
+                if claim.mode is None:
+                    run.detail = DETAILS["legacy"]
+                elif now < claim.deadline:
                     preparation = new_run(JenkinsPhase.PREPARATION, now, claim.deadline)
                     preparation.git_commit = run.git_commit
                     preparation.image_digest = run.image_digest
@@ -262,21 +275,31 @@ class JenkinsWorker:
                     evaluation.pipeline_runs.append(preparation)
                     evaluation.status = EvaluationStatus.DEPLOYING
                     return
-                run.detail = DETAILS["timed_out"]
-            if run.jenkins_phase == JenkinsPhase.PREPARATION and observation.artifact:
-                providers = observation.artifact["providers"]
-                for result in evaluation.results:
-                    result.preparation = providers[result.provider.value]
-                ready = sum(row["status"] == "succeeded" for row in providers.values())
-                if ready == len(providers) and run.status == PipelineStatus.COMPLETED:
-                    evaluation.status = EvaluationStatus.INFRASTRUCTURE_READY
-                elif 0 < ready < len(providers):
-                    evaluation.status = EvaluationStatus.PARTIAL
                 else:
-                    evaluation.status = EvaluationStatus.FAILED
+                    run.detail = DETAILS["timed_out"]
+            if run.jenkins_phase == JenkinsPhase.PREPARATION and observation.artifact:
+                self.save_preparation(evaluation, run, observation.artifact)
             else:
                 evaluation.status = EvaluationStatus.FAILED
             evaluation.completed_at = now
+
+    @staticmethod
+    def save_preparation(evaluation, run, artifact):
+        if evaluation.execution_mode == ExecutionMode.LOCAL:
+            evaluation.local_preparation = artifact["local"]
+            evaluation.status = (EvaluationStatus.LOCAL_VALIDATED if run.status == PipelineStatus.COMPLETED
+                                 else EvaluationStatus.FAILED)
+            return
+        providers = artifact["providers"]
+        for result in evaluation.results:
+            result.preparation = providers[result.provider.value]
+        ready = sum(row["status"] == "succeeded" for row in providers.values())
+        if ready == len(providers) and run.status == PipelineStatus.COMPLETED:
+            evaluation.status = EvaluationStatus.INFRASTRUCTURE_READY
+        elif 0 < ready < len(providers):
+            evaluation.status = EvaluationStatus.PARTIAL
+        else:
+            evaluation.status = EvaluationStatus.FAILED
 
     def tick(self):
         claim = self.claim()

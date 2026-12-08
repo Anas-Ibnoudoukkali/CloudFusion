@@ -16,7 +16,7 @@ class WorkloadIdentity:
     application_id: UUID
     operation_kind: OperationKind
     operation_id: UUID
-    provider: Provider
+    provider: Provider | Literal["local"]
 
     def __post_init__(self) -> None:
         for field in ("application_id", "operation_id"):
@@ -25,13 +25,13 @@ class WorkloadIdentity:
                 raise ValueError(f"{field} must be a non-nil UUID")
         if self.operation_kind not in ("evaluation", "deployment"):
             raise ValueError("operation_kind must be evaluation or deployment")
-        if not isinstance(self.provider, Provider):
-            raise ValueError("provider must be a CloudFusion Provider")
+        if not isinstance(self.provider, Provider) and not (self.provider == "local" and self.operation_kind == "evaluation"):
+            raise ValueError("Expected a CloudFusion provider or a local evaluation target")
 
 
 def namespace_name(identity: WorkloadIdentity) -> str:
     """Return a DNS label under CloudFusion's prefix, independent of display names."""
-    scope = f"{identity.operation_kind}-{identity.provider.value.lower()}"
+    scope = f"{identity.operation_kind}-{identity.provider.lower()}"
     key = f"{scope}:{identity.application_id.hex}:{identity.operation_id.hex}"
     return f"cf-{scope}-{sha256(key.encode('ascii')).hexdigest()[:40]}"
 
@@ -42,7 +42,8 @@ def _ownership_labels(identity: WorkloadIdentity) -> dict[str, str]:
         "cloudfusion.io/application-id": str(identity.application_id),
         "cloudfusion.io/operation-kind": identity.operation_kind,
         "cloudfusion.io/operation-id": str(identity.operation_id),
-        "cloudfusion.io/provider": identity.provider.value.lower(),
+        **({"cloudfusion.io/target": "local"} if identity.provider == "local"
+           else {"cloudfusion.io/provider": identity.provider.lower()}),
     }
 
 

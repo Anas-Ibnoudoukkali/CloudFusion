@@ -26,7 +26,6 @@ docker version
 docker system df
 curl -fsS -o /dev/null http://127.0.0.1:8080/login
 kubectl --context kind-cloudfusion-aws-test version
-kubectl --context kind-cloudfusion-oci version
 ```
 
 The default kubectl `v1.37.2` matches the local Kind clusters' v1.37 minor. For other clusters, choose an exact kubectl patch within one minor of both servers and pass it as `--build-arg KUBECTL_VERSION=v1.x.y`. Also check Helm's support matrix for both servers. If their versions have no supported shared kubectl minor, use separately tagged agent builds for the corresponding environments. Docker negotiates an API version with the existing daemon. [kubectl version skew](https://kubernetes.io/releases/version-skew-policy/#kubectl) · [Helm version skew](https://helm.sh/docs/topics/version_skew/) · [Docker API negotiation](https://docs.docker.com/reference/cli/docker/version/#api-version-and-version-negotiation)
@@ -41,7 +40,7 @@ The smoke test verifies Java and the pinned CLI versions, reports the Debian pac
 
 ## Prepare runtime files outside the repository
 
-Use a private host directory. The example exports the two existing Kind kubeconfigs, keeps their loopback endpoints and CA data, and merges them into one self-contained config. Kind exports carry administrative access, so use them only for these trusted local test clusters. For a shared or production cluster, provision a separate identity with task-scoped Kubernetes permissions.
+Use a private host directory. The example exports the configured local Kind kubeconfig and preserves its loopback endpoint and CA data. Keep the current mounted kubeconfig if it already contains the local context. Kind exports carry administrative access, so restrict them to the trusted local workspace. For a shared or production cluster, provision a separate identity with task-scoped Kubernetes permissions.
 
 ```bash
 agent_dir="$HOME/.local/share/cloudfusion-jenkins-agent"
@@ -49,14 +48,10 @@ install -d -m 0700 "$agent_dir"
 (
   set -euo pipefail
   umask 077
-  kube_stage=$(mktemp -d "$agent_dir/kubeconfig.XXXXXX")
-  trap 'rm -rf "$kube_stage"' EXIT
-
-  kind get kubeconfig --name cloudfusion-aws-test > "$kube_stage/aws"
-  kind get kubeconfig --name cloudfusion-oci > "$kube_stage/oci"
-  KUBECONFIG="$kube_stage/aws:$kube_stage/oci" kubectl config view --raw --flatten \
-    > "$kube_stage/merged"
-  mv "$kube_stage/merged" "$agent_dir/kubeconfig"
+  kube_stage=$(mktemp "$agent_dir/kubeconfig.XXXXXX")
+  trap 'rm -f "$kube_stage"' EXIT
+  kind get kubeconfig --name cloudfusion-aws-test > "$kube_stage"
+  mv "$kube_stage" "$agent_dir/kubeconfig"
 )
 ```
 
@@ -122,7 +117,6 @@ docker exec cloudfusion-agent cloudfusion-agent-smoke-test
 docker exec cloudfusion-agent docker version
 docker exec cloudfusion-agent docker buildx ls
 docker exec cloudfusion-agent kubectl --context kind-cloudfusion-aws-test --request-timeout=10s version
-docker exec cloudfusion-agent kubectl --context kind-cloudfusion-oci --request-timeout=10s version
 ```
 
-Confirm the node is **Online** in Jenkins and shows the expected label and one executor. Check the Docker server output and both Kubernetes server versions. If Docker reports permission denied, compare the socket's group with `docker exec cloudfusion-agent id`. If a Kind request fails, confirm the exported endpoint still matches the running cluster and that the CA and client credentials belong to it. If Jenkins fails to connect, review its node launch settings and the agent log for a WebSocket connection or Remoting compatibility error. Keep the controller on its existing container and volume.
+Confirm the node is **Online** in Jenkins and shows the expected label and one executor. Check the Docker server output and the local Kubernetes server version. If Docker reports permission denied, compare the socket's group with `docker exec cloudfusion-agent id`. If a Kind request fails, confirm the exported endpoint still matches the running cluster and that the CA and client credentials belong to it. If Jenkins fails to connect, review its node launch settings and the agent log for a WebSocket connection or Remoting compatibility error. Keep the controller on its existing container and volume.

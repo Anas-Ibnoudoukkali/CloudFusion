@@ -10,6 +10,7 @@ pipeline {
         timeout(time: 35, unit: 'MINUTES')
     }
     parameters {
+        choice(name: 'EXECUTION_MODE', choices: ['LOCAL', 'CLOUD'], description: 'Local Kind validation or real cloud deployment')
         string(name: 'CLOUDFUSION_RUN_ID', defaultValue: '', description: 'Optional FastAPI pipeline run UUID for reconciliation')
         string(name: 'PUBLISH_BUILD_NUMBER', description: 'Build number of cloudfusion-build-publish with a published artifact')
     }
@@ -30,7 +31,7 @@ pipeline {
                 }
             }
         }
-        stage('Deploy to selected providers') {
+        stage('Deploy application') {
             steps {
                 script {
                     withCredentials([file(credentialsId: 'ghcr-pull-dockerconfig', variable: 'CF_PULL_CONFIG')]) {

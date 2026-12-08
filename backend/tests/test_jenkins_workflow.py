@@ -17,10 +17,10 @@ from sqlalchemy.orm import sessionmaker
 from app.db.base import Base
 from app.db.session import get_session
 from app.main import app
-from app.models.entities import Evaluation, PipelineRun
-from app.models.status import EvaluationStatus, JenkinsPhase, PipelineStatus, Provider
+from app.models.entities import Evaluation, EvaluationResult, PipelineRun
+from app.models.status import EvaluationStatus, ExecutionMode, JenkinsPhase, PipelineStatus, Provider
 from app.schemas.applications import ApplicationConfig
-from app.schemas.operations import EvaluationCreate
+from app.schemas.operations import EvaluationCreate, EvaluationReport
 from app.services.applications import create_application
 from app.services.evaluations import create_evaluation
 from app.services.jenkins import BUILD_JOB, DEPLOY_JOB, RUN_PARAMETER, Build, Execution, JenkinsError
@@ -50,13 +50,13 @@ class Scenario:
             self.application_id = create_application(session, ApplicationConfig.model_validate(payload)).id
 
     def new_worker(self):
-        return JenkinsWorker(self.sessions, self.client, poll_interval=1, clock=lambda: self.now)
+        return JenkinsWorker(self.sessions, self.client, poll_interval=1, cloud_enabled=True, clock=lambda: self.now)
 
-    def start(self, providers=None):
+    def start(self, providers=None, *, mode=ExecutionMode.CLOUD):
         with self.sessions() as session:
             self.evaluation_id = create_evaluation(
-                session, EvaluationCreate(application_id=self.application_id, providers=providers),
-                jenkins_workflow_timeout=90,
+                session, EvaluationCreate(application_id=self.application_id, execution_mode=mode, providers=providers),
+                jenkins_workflow_timeout=90, cloud_enabled=True,
             ).id
         self.now += timedelta(seconds=1)
         assert not self.client.trigger.called
@@ -103,7 +103,7 @@ class Scenario:
                 "health_status": "failed" if provider == fail else "healthy", "rollback_status": "not_needed",
                 "started_at": TIME, "finished_at": TIME, "error": "secret-from-controller",
             })
-        return {"schema_version": 1, "status": "partial" if fail else "succeeded", "publish_build_number": 7,
+        return {"schema_version": 2, "execution_mode": "CLOUD", "status": "partial" if fail else "succeeded", "publish_build_number": 7,
                 "image_reference": archive["image_reference"], "providers": rows, "started_at": TIME,
                 "finished_at": TIME}
 
@@ -158,7 +158,7 @@ def test_build_to_deploy_persists_independent_results(scenario, failed):
     scenario.tick()
     assert scenario.client.trigger.call_args_list[0].args[0] == BUILD_JOB
     assert scenario.client.trigger.call_args.args == (
-        DEPLOY_JOB, {RUN_PARAMETER: str(preparation.id), "PUBLISH_BUILD_NUMBER": "7"},
+        DEPLOY_JOB, {RUN_PARAMETER: str(preparation.id), "PUBLISH_BUILD_NUMBER": "7", "EXECUTION_MODE": "CLOUD"},
     )
     scenario.client.queue.return_value = Execution(124, 8)
     scenario.client.build.return_value = Build(8, "FAILURE" if failed else "SUCCESS", 1001)
@@ -176,6 +176,47 @@ def test_build_to_deploy_persists_independent_results(scenario, failed):
     assert scenario.get_run(JenkinsPhase.PREPARATION).validated_artifact
     assert scenario.get_run().id == run.id
     assert scenario.client.trigger.call_count == 2
+    assert not scenario.worker.tick()
+
+
+@pytest.mark.parametrize("outcome", ["succeeded", "failed", "unavailable", "wrong_mode"])
+def test_local_validation_persists_one_result_and_dispatches_each_job_once(scenario, outcome):
+    scenario.start(mode=ExecutionMode.LOCAL)
+    assert not scenario.get_evaluation().results
+    archive = scenario.publish()
+    assert archive["application_config"]["target_providers"] == ["AWS", "OCI"]
+    scenario.client.trigger.return_value = 124
+    scenario.tick()
+    assert scenario.client.trigger.call_args.args[1]["EXECUTION_MODE"] == "LOCAL"
+    scenario.client.queue.return_value = Execution(124, 8)
+    scenario.client.build.return_value = Build(8, "SUCCESS" if outcome == "succeeded" else "FAILURE", 1001)
+    report = scenario.provider_report(archive)
+    row = report.pop("providers")[0]
+    del row["provider"]
+    row["namespace"] = namespace_name(WorkloadIdentity(scenario.application_id, "evaluation", scenario.evaluation_id, "local"))
+    report.update(execution_mode="CLOUD" if outcome == "wrong_mode" else "LOCAL", local=row)
+    if outcome != "succeeded":
+        report["status"] = "failed"
+        row.update(status="failed", health_status="failed", error={"stage": "HTTP health", "message": "secret"})
+    if outcome == "unavailable":
+        report["error_code"] = "local_unavailable"
+        row.update(status="not_run", health_status="not_checked", readiness_status="not_checked", error=None)
+    scenario.client.artifact.return_value = report
+    scenario.tick()
+    evaluation = scenario.get_evaluation()
+    assert evaluation.status == (EvaluationStatus.LOCAL_VALIDATED if outcome == "succeeded" else EvaluationStatus.FAILED)
+    assert not evaluation.results
+    assert evaluation.image_digest == DIGEST
+    if outcome == "wrong_mode":
+        assert evaluation.local_preparation is None
+    else:
+        assert evaluation.local_preparation["status"] == row["status"]
+    if outcome == "failed":
+        assert evaluation.local_preparation["failure_stage"] == "HTTP health"
+        assert "secret" not in str(evaluation.local_preparation)
+    if outcome == "unavailable":
+        assert "local Kind cluster" in scenario.get_run(JenkinsPhase.PREPARATION).detail
+    assert [call.args[0] for call in scenario.client.trigger.call_args_list] == [BUILD_JOB, DEPLOY_JOB]
     assert not scenario.worker.tick()
 
 
@@ -234,6 +275,29 @@ def test_queue_cancellation(scenario):
     assert scenario.get_run().status == PipelineStatus.CANCELLED
     assert scenario.get_evaluation().status == EvaluationStatus.FAILED
     assert scenario.get_run(JenkinsPhase.PREPARATION) is None
+
+
+def test_historical_evaluation_keeps_its_provider_history(scenario):
+    with scenario.sessions.begin() as session:
+        historical = Evaluation(
+            application_id=scenario.application_id,
+            configuration_snapshot=ApplicationConfig.model_validate(scenario.payload).model_dump(mode="json"),
+            status=EvaluationStatus.INFRASTRUCTURE_READY,
+            image_digest=DIGEST,
+            results=[EvaluationResult(provider=Provider.AWS), EvaluationResult(provider=Provider.OCI)],
+        )
+        session.add(historical)
+        session.flush()
+        scenario.evaluation_id = historical.id
+
+    report = EvaluationReport.model_validate(scenario.get_evaluation()).model_dump(mode="json")
+    assert report["execution_mode"] is None
+    assert report["local_preparation"] is None
+    assert report["status"] == "INFRASTRUCTURE_READY"
+    assert report["image_digest"] == DIGEST
+    assert report["providers"] == ["AWS", "OCI"]
+    assert [row["provider"] for row in report["results"]] == ["AWS", "OCI"]
+    assert not scenario.worker.tick()
 
 
 def test_ambiguous_dispatch_recovers_after_restart_and_temporary_outage(scenario):
@@ -320,10 +384,17 @@ def test_api_commits_before_worker_and_exposes_sanitized_status(scenario, monkey
     # The isolated ASGI test loop uses an in-process executor for the sync route functions.
     monkeypatch.setattr("fastapi.routing.run_in_threadpool", run_inline)
     monkeypatch.setitem(app.dependency_overrides, get_session, isolated_session)
-    monkeypatch.setattr(app.state, "settings", Mock(jenkins_enabled=True, jenkins_workflow_timeout=90))
+    monkeypatch.setattr(app.state, "settings", Mock(jenkins_enabled=True, jenkins_workflow_timeout=90,
+                                                     jenkins_cloud_enabled=False))
 
     async def check():
         async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testing") as client:
+            for mode, status in (("CLOUD", 409), ("KIND", 422)):
+                rejected = await client.post("/api/v1/evaluations", json={
+                    "application_id": str(scenario.application_id), "execution_mode": mode,
+                })
+                assert rejected.status_code == status
+            assert (await client.get("/api/v1/pipeline-runs")).json() == []
             response = await client.post("/api/v1/evaluations", json={"application_id": str(scenario.application_id)})
             assert response.status_code == 201, response.text
             scenario.evaluation_id = response.json()["id"]
@@ -340,6 +411,8 @@ def test_api_commits_before_worker_and_exposes_sanitized_status(scenario, monkey
             assert "validated_artifact" not in run.json()
             report = await client.get(f"/api/v1/evaluations/{scenario.evaluation_id}/report")
             assert report.json()["status"] == "FAILED"
-            assert report.json()["results"][0]["preparation"] is None
+            assert report.json()["execution_mode"] == "LOCAL"
+            assert report.json()["results"] == []
+            assert report.json()["local_preparation"] is None
 
     asyncio.run(asyncio.wait_for(check(), timeout=15))

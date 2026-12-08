@@ -128,7 +128,7 @@ See the [infrastructure pipeline runbook](docs/jenkins-infrastructure.md) for Te
 
 ## Jenkins evaluation preparation
 
-FastAPI can dispatch the application jobs and persist their progress and provider health results. Follow the [integration runbook](docs/jenkins-evaluation-integration.md) for the Jenkins service identity, private Compose network, migration, and manual checks.
+FastAPI dispatches the application jobs and records their progress. Local validation uses one configured Kind cluster and records a single health result. Cloud evaluation requires explicitly enabled real provider targets. Follow the [integration runbook](docs/jenkins-evaluation-integration.md) for the private Compose network, migration, manual checks, and steps to stop the redundant OCI Kind cluster.
 
 ## Development status
 

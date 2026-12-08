@@ -14,6 +14,7 @@ from uuid import uuid4
 
 import yaml
 
+from app.models.status import ExecutionMode
 from app.services.helm_values import map_helm_values
 from app.services.kubernetes_isolation import (
     WorkloadIdentity, namespace_manifest, namespace_name, resource_quota_manifest,
@@ -275,26 +276,62 @@ def deploy_provider(cluster, identity, config, data, auth, result):
             raise
 
 
-def deploy_all(data, policy, build_number, credential_path):
+def check_context(context, api_server=None):
+    argv = ["kubectl", "--context", context, "--request-timeout=10s"]
+    entries = json.loads(run([*argv, "config", "view", "--minify", "-o", "json"], timeout=12))["clusters"]
+    if len(entries) != 1:
+        raise PipelineError("Expected exactly one kubeconfig cluster for the configured context")
+    entry = entries[0]
+    cluster = entry["cluster"]
+    kind = entry["name"].lower().startswith("kind-")
+    if cluster.get("insecure-skip-tls-verify") or (api_server is None and not kind):
+        raise PipelineError("The local context must be Kind, and target contexts must verify TLS")
+    if api_server is not None and (kind or cluster["server"].rstrip("/") != api_server):
+        raise PipelineError("Kubeconfig does not match the pinned cloud API server")
+    if run([*argv, "get", "--raw", "/readyz"], timeout=12).strip() != "ok":
+        raise PipelineError("The Kubernetes API server is not ready")
+
+
+def deploy_all(data, policy, build_number, credential_path, mode):
+    try:
+        mode = ExecutionMode(mode)
+    except ValueError:
+        raise PipelineError("EXECUTION_MODE must be LOCAL or CLOUD") from None
     config, app_id, op_id = validate_artifact(data, policy, build_number)
-    providers = [
-        (WorkloadIdentity(app_id, data["operation_kind"], op_id, provider), policy.provider_contexts[provider])
-        for provider in config.target_providers
-    ]
+    local = mode == ExecutionMode.LOCAL
+    if local and data["operation_kind"] != "evaluation":
+        raise PipelineError("LOCAL mode requires an evaluation build artifact")
+    scope = ["local"] if local else config.target_providers
+    identities = [WorkloadIdentity(app_id, data["operation_kind"], op_id, target) for target in scope]
     results = [{
         "application_id": str(app_id), "operation_id": str(op_id), "operation_kind": data["operation_kind"],
-        "provider": identity.provider.value, "context": context, "namespace": namespace_name(identity),
+        **({} if local else {"provider": identity.provider.value}), "namespace": namespace_name(identity),
         "helm_release": RELEASE, "image_digest": data["image_digest"], "status": "not_run",
         "readiness_status": "not_checked", "health_status": "not_checked", "rollback_status": "not_needed",
         "started_at": None, "finished_at": None,
-    } for identity, context in providers]
-    report = {"schema_version": 1, "status": "running", "started_at": timestamp(), "finished_at": None,
-              "publish_build_number": build_number, "image_reference": data["image_reference"], "providers": results}
+    } for identity in identities]
+    report = {"schema_version": 2, "execution_mode": mode.value, "status": "running", "started_at": timestamp(),
+              "finished_at": None, "publish_build_number": build_number, "image_reference": data["image_reference"],
+              **({"local": results[0]} if local else {"providers": results})}
     path = ARTIFACTS / "deployment-result.json"
     write_json(path, report)
     try:
         auth = pull_config(credential_path)
-        for (identity, context), result in zip(providers, results, strict=True):
+        try:
+            if local:
+                targets = [(policy.local_context, None)]
+            else:
+                targets = [(policy.cloud_targets[p].context, policy.cloud_targets[p].api_server) for p in scope]
+            for context, api_server in targets:
+                check_context(context, api_server)
+        except Interrupted:
+            raise
+        except (PipelineError, ValueError, KeyError, OSError, TypeError):
+            report["error_code"] = "local_unavailable" if local else "cloud_unavailable"
+            message = "Local Kind context is not ready" if local else "Cloud infrastructure is not configured or ready"
+            raise PipelineError(message) from None
+        for identity, (context, _), result in zip(identities, targets, results, strict=True):
+            result["context"] = context
             result["started_at"] = timestamp()
             try:
                 deploy_provider(Cluster(identity, context, uuid4().hex), identity, config, data, auth, result)
@@ -326,8 +363,9 @@ def main():
     try:
         data = load_json(ARTIFACTS / "build-result.json")
         build_number = bounded(os.environ["PUBLISH_BUILD_NUMBER"], "PUBLISH_BUILD_NUMBER", 1, 999999)
-        status = deploy_all(data, Policy.load(), build_number, os.environ.get("CF_PULL_CONFIG", ""))
-        print(f"Deployment result: {status}. See deployment-result.json for provider details.")
+        status = deploy_all(data, Policy.load(), build_number, os.environ.get("CF_PULL_CONFIG", ""),
+                            os.environ.get("EXECUTION_MODE", ""))
+        print(f"Deployment result: {status}. See deployment-result.json for details.")
         return int(status != "succeeded")
     except (PipelineError, KeyError, OSError, ValueError, TypeError) as error:
         print(str(error) if isinstance(error, PipelineError) else "Invalid or missing deployment input", file=sys.stderr)

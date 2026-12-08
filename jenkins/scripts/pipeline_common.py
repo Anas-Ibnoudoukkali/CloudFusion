@@ -6,7 +6,9 @@ import re
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from ipaddress import ip_address
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from pydantic import ValidationError
@@ -22,6 +24,8 @@ ARTIFACTS = Path("artifacts")
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 OWNER = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
+CONTEXT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,252}")
+DEFAULT_LOCAL_CONTEXT = "kind-cloudfusion-aws-test"
 
 
 class PipelineError(RuntimeError):
@@ -106,10 +110,38 @@ def github_url(url):
 
 
 @dataclass(frozen=True)
+class CloudTarget:
+    context: str
+    api_server: str
+
+
+def cloud_endpoint(value):
+    if not isinstance(value, str) or any(char.isspace() for char in value):
+        return False
+    try:
+        endpoint = urlsplit(value)
+        port = endpoint.port
+        host = endpoint.hostname or ""
+        try:
+            address = ip_address(host)
+        except ValueError:
+            address = None
+    except ValueError:
+        return False
+    return (endpoint.scheme == "https" and endpoint.username is None and not endpoint.query
+            and not endpoint.fragment and endpoint.path in ("", "/") and port != 0
+            and (address is not None or bool(re.fullmatch(r"[a-z0-9.-]+", host)))
+            and host.rstrip(".") != "localhost" and not host.rstrip(".").endswith(".localhost")
+            and (address is None or not (address.is_loopback or address.is_unspecified or address.is_link_local
+                                         or getattr(address, "ipv4_mapped", None))))
+
+
+@dataclass(frozen=True)
 class Policy:
     trusted_repositories: frozenset[str]
     ghcr_owner: str
-    provider_contexts: dict[Provider, str]
+    local_context: str
+    cloud_targets: dict[Provider, CloudTarget]
 
     @classmethod
     def load(cls, path=ROOT / "jenkins/policy.json"):
@@ -120,14 +152,25 @@ class Policy:
         repositories = data["trusted_repositories"]
         if not isinstance(repositories, list) or not repositories:
             raise PipelineError("The operator repository allowlist is empty")
-        contexts = data["provider_contexts"]
-        if not isinstance(contexts, dict) or set(contexts) != set(Provider):
-            raise PipelineError("Set both provider contexts in the operator policy")
-        if any(not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,252}", name)
-               for name in contexts.values()):
-            raise PipelineError("Invalid Kubernetes context in the operator policy")
-        return cls(frozenset(github_url(url) for url in repositories), owner,
-                   {Provider(key): value for key, value in contexts.items()})
+        local = data.get("local_context", DEFAULT_LOCAL_CONTEXT)
+        if not isinstance(local, str) or not CONTEXT.fullmatch(local) or not local.startswith("kind-"):
+            raise PipelineError("Set a Kind context name in local_context")
+        targets = data.get("cloud_targets", {})
+        if not isinstance(targets, dict) or not set(targets).issubset(Provider):
+            raise PipelineError("Set cloud targets by AWS or OCI provider name")
+        cloud = {}
+        for provider, target in targets.items():
+            if not isinstance(target, dict) or set(target) != {"context", "api_server"}:
+                raise PipelineError("Each cloud target must specify a context and a pinned API server")
+            context, endpoint = target["context"], target["api_server"]
+            if (not isinstance(context, str) or not CONTEXT.fullmatch(context)
+                    or context.lower().startswith("kind-") or not cloud_endpoint(endpoint)):
+                raise PipelineError("Cloud targets require a non-Kind context and a non-loopback HTTPS API server")
+            cloud[Provider(provider)] = CloudTarget(context, endpoint.rstrip("/"))
+        if (len({target.context for target in cloud.values()}) != len(cloud)
+                or len({target.api_server for target in cloud.values()}) != len(cloud)):
+            raise PipelineError("Cloud providers must use distinct contexts and API servers")
+        return cls(frozenset(github_url(url) for url in repositories), owner, local, cloud)
 
     def require_trusted(self, config):
         if github_url(config.repository_url) not in self.trusted_repositories:

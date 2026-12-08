@@ -12,7 +12,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base
 from app.models.status import (
     ACTIVE_DEPLOYMENT_STATUSES, ACTIVE_EVALUATION_STATUSES, CompatibilityStatus,
-    DeploymentStatus, EvaluationStatus, JenkinsPhase, PipelineStatus, PipelineType, Provider,
+    DeploymentStatus, EvaluationStatus, ExecutionMode, JenkinsPhase, PipelineStatus, PipelineType, Provider,
 )
 
 
@@ -75,6 +75,8 @@ class Evaluation(RunTimestamps, Base):
         status_column(EvaluationStatus, "status"), server_default=EvaluationStatus.PENDING.value,
     )
     configuration_snapshot: Mapped[dict] = mapped_column(JSONB)
+    execution_mode: Mapped[ExecutionMode | None] = mapped_column(status_column(ExecutionMode, "execution_mode"))
+    local_preparation: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     git_commit: Mapped[str | None] = mapped_column(String(64))
     image_digest: Mapped[str | None] = mapped_column(String(71))
 

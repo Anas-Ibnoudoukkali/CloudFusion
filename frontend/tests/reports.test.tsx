@@ -1,10 +1,14 @@
 import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { expect, it, vi } from 'vitest'
+import { beforeAll, expect, it, vi } from 'vitest'
 import { deploymentBlock } from '../src/utils/operations'
 import {
   application, applicationId, deployment, deploymentId, evaluation, evaluationId, renderApp, report, stubApi,
 } from './fixtures'
+
+beforeAll(async () => {
+  await import('../src/features/reports/Benchmark')
+}, 15_000)
 
 it('renders measured bars and estimates and keeps an unrecorded value distinct from zero', async () => {
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 480, 132))

@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     postgres_host: str = Field("127.0.0.1", validation_alias="POSTGRES_HOST")
     postgres_port: int = Field(5433, validation_alias="POSTGRES_PORT")
     jenkins_enabled: bool = Field(False, validation_alias="JENKINS_ENABLED")
+    jenkins_cloud_enabled: bool = Field(False, validation_alias="JENKINS_CLOUD_ENABLED")
     jenkins_base_url: str = Field("", validation_alias="JENKINS_BASE_URL", repr=False)
     jenkins_username: SecretStr = Field(SecretStr(""), validation_alias="JENKINS_USERNAME")
     jenkins_api_token: SecretStr = Field(SecretStr(""), validation_alias="JENKINS_API_TOKEN")

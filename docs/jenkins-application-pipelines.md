@@ -1,15 +1,12 @@
 # CloudFusion Jenkins application pipelines
 
-Tasks 30–32 use two manually triggered Jenkins jobs on `cloudfusion-local`. The build job validates an application, tests its built image, and publishes it once. The deploy job consumes that build's archived immutable reference and deploys the same digest to each selected provider. The jobs share the existing FastAPI configuration schema, Helm values mapper, namespace and quota generator, and application chart. The repository supplying the application never supplies the Jenkinsfile.
+Two Jenkins jobs run on `cloudfusion-local`. The build job validates an application, tests its built image, and publishes it once. The deploy job consumes that build’s immutable reference. It deploys to the single configured Kind context in LOCAL mode, or to each selected real cloud context in CLOUD mode. The jobs share the existing FastAPI configuration schema, Helm values mapper, namespace and quota generator, and application chart. The repository supplying the application never supplies the Jenkinsfile.
 
 ## Operator setup
 
-1. Edit [jenkins/policy.json](../jenkins/policy.json) on the trusted CloudFusion jobs branch. Set `ghcr_owner` to a lowercase GitHub organization or user account with write access for `ghcr-credentials`. Set `trusted_repositories` to the exact HTTPS GitHub repository URLs you have reviewed. The policy ships closed. Repository comparison is case-insensitive and ignores a terminal `.git` suffix. Review the Dockerfiles, dependencies, and source refs operators will allow this agent to run. The provider map is maintained in the same trusted file.
+1. Edit [jenkins/policy.json](../jenkins/policy.json) on the trusted CloudFusion jobs branch. Set `ghcr_owner` to a lowercase GitHub organization or user account with write access for `ghcr-credentials`. Set `trusted_repositories` to the exact HTTPS GitHub repository URLs you have reviewed. The policy ships closed. Repository comparison is case-insensitive and ignores a terminal `.git` suffix. Review the Dockerfiles, dependencies, and source refs operators will allow this agent to run. Set `local_context` to the existing `kind-cloudfusion-aws-test` kubeconfig context. Keep `cloud_targets` empty until real clusters and agent access are available.
 
-   | Provider | Current kubeconfig context |
-   | --- | --- |
-   | AWS | `kind-cloudfusion-aws-test` |
-   | OCI | `kind-cloudfusion-oci` |
+   For future CLOUD use, add each enabled provider under `cloud_targets` in the trusted policy. Each object needs the operator-selected `context` and the exact HTTPS `api_server` issued for that cluster. Pin these values from the real cluster configuration. AWS EKS uses DNS endpoints, including for private access. OCI OKE can use a private or public IP endpoint. The agent must reach each selected endpoint, verify TLS and have access to `/readyz`, the relevant namespace operations and workload administration. The deploy job checks all selected targets before making changes. [EKS cluster endpoints](https://docs.aws.amazon.com/eks/latest/userguide/cluster-endpoint.html) · [OKE cluster endpoints](https://docs.oracle.com/en-us/iaas/Content/ContEng/Concepts/contengclustersnodes.htm)
 
 2. Ensure the existing agent is online and that it is the only executor with this label. Use the existing Jenkins **Pipeline**, **Git**, **Credentials Binding**, and **Copy Artifact** plugins. If Copy Artifact is missing, install a controller-compatible version manually. Keep it in Production mode. The build Jenkinsfile grants artifact copy permission only to the deploy job. [Copy Artifact permissions](https://plugins.jenkins.io/copyartifact/#permissions-to-copy-artifact)
 
@@ -76,6 +73,7 @@ The deploy job creates the `cloudfusion-ghcr-pull` Secret in each owned namespac
 | `HEALTH_ATTEMPTS` | Build smoke-test attempts, 1–30. Default 12. |
 | `HEALTH_DELAY_SECONDS` | Delay between build smoke-test attempts, 1–10 seconds. Default 2. |
 | `HEALTH_TIMEOUT_SECONDS` | Deadline per build HTTP request, 1–10 seconds. Default 3. |
+| `EXECUTION_MODE` | Deploy job only. `LOCAL` uses one Kind context for evaluation builds. `CLOUD` uses real cloud targets. |
 | `PUBLISH_BUILD_NUMBER` | Deploy job only. Select the build number of `cloudfusion-build-publish` that archived a published result. |
 
 Specify a branch name or a full lowercase Git SHA reachable in the cloned public repository through `branch`. Checkout uses HTTPS without redirects, submodules, or Git credential helpers. Dockerfile and context paths must resolve inside the checkout, including symlink resolution. Workspaces, image tags and test containers are isolated by run. The test uses a Docker-assigned loopback port, CPU and memory limits, a PID cap, dropped capabilities and no privilege escalation. It requires a numeric non-root image user, rejects Dockerfile-declared volumes, and checks for direct HTTP 2xx and a running container. The user application never mounts Docker or Kubernetes credentials.
@@ -126,27 +124,26 @@ Repositories use `ghcr.io/<owner>/cloudfusion-<application-uuid-hex>`. The tag c
    ```
 
 4. Open the completed build's archived `build-result.json`. Verify the commit and `ghcr.io/…@sha256:…` reference, and grant the separate pull identity read access to the new package if needed.
-5. Run **cloudfusion-deploy → Build with Parameters** with the build number from step 4. Check `artifacts/deployment-result.json`. It records each provider's context, namespace, release, identical image digest, readiness and HTTP status, timestamps, diagnostic Pod states, and any rollback outcome. A mixed outcome produces `partial` and a failed Jenkins build.
-6. Verify both clusters using the exact namespace strings in that artifact. From the host, set the two variables to those values first.
+5. Run **cloudfusion-deploy → Build with Parameters** using the publish build number and `EXECUTION_MODE=LOCAL`. The version 2 `artifacts/deployment-result.json` contains one `local` result with the context, namespace, digest, health checks and rollback. A CLOUD report contains independent `providers` rows. Historical version 1 build artifacts can still be used for an explicit manual deploy. Historical version 1 deployment artifacts remain available in Jenkins history.
+6. Enter the namespace from the artifact and verify it in the local context.
 
    ```bash
-   kubectl --context kind-cloudfusion-aws-test -n "$aws_namespace" get deployment,service,pods,resourcequota
-   kubectl --context kind-cloudfusion-oci -n "$oci_namespace" get deployment,service,pods,resourcequota
-   kubectl --context kind-cloudfusion-aws-test -n "$aws_namespace" get deployment app-workload \
-     -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
-   kubectl --context kind-cloudfusion-oci -n "$oci_namespace" get deployment app-workload \
+   local_context=kind-cloudfusion-aws-test
+   read -rp 'Namespace from the local result: ' local_namespace
+   kubectl --context "$local_context" -n "$local_namespace" get deployment,service,pods,resourcequota
+   kubectl --context "$local_context" -n "$local_namespace" get deployment app-workload \
      -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
    ```
 
-7. Rerun `cloudfusion-deploy` with the same build number to check repeatability. Both providers should keep their original namespace and release names.
+7. A deliberate manual deployment of the same build to the same local context reuses its namespace and release. For an evaluation dispatched by FastAPI, follow the original run from CloudFusion instead of manually submitting a duplicate.
 
 ## Failure handling and cleanup
 
-- Each provider is deployed independently. The job verifies cluster access, checks namespace ownership, applies the rollout-aware quota before the release, and waits for quota initialization. It verifies the Deployment rollout and direct HTTP through a short-lived Service port-forward scoped to the right context and namespace. This verifies one selected Pod through the Service selector.
+- Each configured target uses the same release procedure. After cloud preflight passes, provider rollouts proceed independently. The job verifies cluster access, checks namespace ownership, applies the rollout-aware quota before the release, and waits for quota initialization. It verifies the Deployment rollout and direct HTTP through a short-lived Service port-forward scoped to the right context and namespace. This verifies one selected Pod through the Service selector.
 - If a provider fails after Helm was attempted, the job checks the namespace UID and release ownership labels, including the specific attempt marker. It restores the prior deployed revision or uninstalls only a newly installed release that it can identify as its own. Unverifiable or superseded resources require manual review. The namespace, quota and pull Secret remain for diagnostics and retries. Keep one workload release per generated namespace. Avoid concurrent manual changes to the same release, quota or Secret while a job is running.
 - An image pull error usually means the separate reader lacks package access or the bound pull file is invalid. Check the provider report for `ErrImagePull` or `ImagePullBackOff`. Check readiness errors against the configured HTTP path, application port, numeric user, resource limits and available capacity. If Copy Artifact fails, check the fixed job names, build number, and Production-mode permissions. If the repository was renamed, explicitly review and update the allowlist.
 - The build removes only its uniquely tagged, labeled local image and exact labeled test container. Jenkins removes that run's workspace. Forced interruption or loss of the agent can prevent cleanup. Inspect the run's labels and IDs before manually removing leftovers; avoid broad Docker cleanup. GHCR retention is managed separately.
-- To clean up the demo, use each provider's context and namespace from the result. Confirm the ownership labels match both UUIDs before running the uninstall and namespace deletion. Repeat for the other provider. If the owned release was already removed by rollback, skip the Helm uninstall after confirming it is absent.
+- To clean up the demo, use the context and namespace from the result. Confirm the ownership labels match both UUIDs before running the uninstall and namespace deletion. For a CLOUD run, repeat for each applicable provider. If the owned release was already removed by rollback, skip the Helm uninstall after confirming it is absent.
 
   ```bash
   kubectl --context "$context" get namespace "$namespace" --show-labels

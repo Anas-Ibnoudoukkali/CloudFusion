@@ -27,7 +27,8 @@ async def lifespan(app: FastAPI):
         settings.jenkins_base_url, settings.jenkins_username.get_secret_value(),
         settings.jenkins_api_token.get_secret_value(), settings.jenkins_request_timeout,
     )
-    worker = JenkinsWorker(SessionLocal, client, poll_interval=settings.jenkins_poll_interval)
+    worker = JenkinsWorker(SessionLocal, client, poll_interval=settings.jenkins_poll_interval,
+                           cloud_enabled=settings.jenkins_cloud_enabled)
     stop = Event()
     task = asyncio.create_task(asyncio.to_thread(worker.run, stop))
     try:

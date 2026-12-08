@@ -6,10 +6,11 @@ import { useResource } from '../../hooks/useResource'
 import { dateLabel, shortId } from '../../utils/format'
 import { isActiveDeployment } from '../../utils/operations'
 import {
-  ButtonLink, EmptyState, Metric, PageHeader, Panel, ProviderList, ProviderMark, RefreshButton,
+  ButtonLink, EmptyState, Metric, PageHeader, Panel, ProviderMark, RefreshButton,
   ResourceView, Status, Table,
 } from '../../components/ui/primitives'
 import { RunTable } from '../../components/ui/RunTable'
+import { EvaluationTarget } from '../evaluations/EvaluationTable'
 import { Topology } from './Topology'
 
 export function DashboardPage() {
@@ -72,11 +73,11 @@ export function DashboardPage() {
     <div className="dashboard-activity">
       <Panel title="Recent evaluations" action={<Link className="text-link" to="/evaluations">View evaluations</Link>}>
         <ResourceView resource={evaluations} label="Loading recent evaluations">{rows => rows.length ?
-          <Table label="Recent evaluations" headers={['Application', 'Providers', 'Status', 'Created']} compact>
+          <Table label="Recent evaluations" headers={['Application', 'Targets', 'Status', 'Created']} compact>
             {rows.slice(0, 5).map(row => <tr key={row.id}>
               <td><Link className="table-link" to={`/evaluations/${row.id}`}>{row.configuration_snapshot.name}</Link>
                 <small className="cell-secondary font-mono">{shortId(row.id)}</small></td>
-              <td><ProviderList values={row.providers} /></td><td><Status value={row.status} /></td>
+              <td><EvaluationTarget evaluation={row} /></td><td><Status value={row.status} /></td>
               <td className="font-mono">{dateLabel(row.created_at)}</td>
             </tr>)}
           </Table>

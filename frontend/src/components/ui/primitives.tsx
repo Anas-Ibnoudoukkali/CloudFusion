@@ -48,7 +48,7 @@ const statusTones: Record<string, string> = {
   COMPLETED: 'success', PASSED: 'success', DEPLOYED: 'success', UNDEPLOYED: 'neutral',
   FAILED: 'error', PARTIAL: 'warning', UNDEPLOYMENT_REQUESTED: 'warning',
   CANCELLED: 'neutral', PENDING: 'warning',
-  INFRASTRUCTURE_READY: 'success', SUCCEEDED: 'success', ABORTED: 'warning', TIMED_OUT: 'error',
+  INFRASTRUCTURE_READY: 'success', LOCAL_VALIDATED: 'success', SUCCEEDED: 'success', ABORTED: 'warning', TIMED_OUT: 'error',
   RECONCILIATION_REQUIRED: 'warning', NOT_RUN: 'neutral',
 }
 

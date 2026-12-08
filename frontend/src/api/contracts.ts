@@ -40,12 +40,14 @@ export const evaluationStages = [
   'PENDING', 'QUEUED', 'BUILDING', 'PROVISIONING', 'DEPLOYING', 'TESTING',
   'COLLECTING_METRICS', 'GENERATING_REPORT', 'CLEANING_UP', 'RECONCILIATION_REQUIRED',
 ] as const
-export const finalEvaluationStatuses = ['COMPLETED', 'PARTIAL', 'FAILED', 'INFRASTRUCTURE_READY'] as const
+export const finalEvaluationStatuses = ['COMPLETED', 'PARTIAL', 'FAILED', 'INFRASTRUCTURE_READY', 'LOCAL_VALIDATED'] as const
 export const evaluationStatuses = [...evaluationStages, ...finalEvaluationStatuses] as const
 export type EvaluationStatus = (typeof evaluationStatuses)[number]
+export type ExecutionMode = 'LOCAL' | 'CLOUD'
 
 export interface EvaluationCreate {
   application_id: string
+  execution_mode: ExecutionMode
   providers?: Provider[] | null
 }
 
@@ -53,6 +55,7 @@ export interface Evaluation {
   id: string
   application_id: string
   status: EvaluationStatus
+  execution_mode: ExecutionMode | null
   providers: Provider[]
   configuration_snapshot: ApplicationConfig
   git_commit: string | null
@@ -102,7 +105,10 @@ export interface EvaluationResult {
   created_at: string
 }
 
-export interface EvaluationReport extends Evaluation { results: EvaluationResult[] }
+export interface EvaluationReport extends Evaluation {
+  results: EvaluationResult[]
+  local_preparation: (NonNullable<EvaluationResult['preparation']> & { failure_stage: string | null }) | null
+}
 
 export const activeDeploymentStatuses = [
   'PENDING', 'DEPLOYING', 'DEPLOYED', 'UNDEPLOYMENT_REQUESTED', 'UNDEPLOYING',

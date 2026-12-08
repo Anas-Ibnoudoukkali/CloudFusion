@@ -29,7 +29,11 @@ def policy(tmp_path):
     path.write_text(json.dumps({
         "trusted_repositories": ["https://github.com/team/demo"],
         "ghcr_owner": "team",
-        "provider_contexts": {"AWS": "kind-cloudfusion-aws-test", "OCI": "kind-cloudfusion-oci"},
+        "local_context": "kind-demo",
+        "cloud_targets": {
+            "AWS": {"context": "eks-demo", "api_server": "https://eks.example.test"},
+            "OCI": {"context": "oke-demo", "api_server": "https://10.0.5.12:6443"},
+        },
     }))
     return Policy.load(path)
 
@@ -121,9 +125,8 @@ def test_valid_artifact_preserves_digest_and_operator_contexts(payload, policy):
     config, application_id, operation_id = deploy.validate_artifact(payload, policy, 7)
     assert (application_id, operation_id) == (UUID(APP), UUID(OP))
     assert config.repository_url.endswith("Team/Demo.git")
-    assert policy.provider_contexts == {
-        Provider.AWS: "kind-cloudfusion-aws-test", Provider.OCI: "kind-cloudfusion-oci",
-    }
+    assert policy.local_context == "kind-demo"
+    assert policy.cloud_targets[Provider.AWS].context == "eks-demo"
     assert payload["image_repository"] == f"ghcr.io/team/cloudfusion-{UUID(APP).hex}"
     assert payload["image_tag"] != image_tag(SHA, OP)
 
@@ -232,7 +235,10 @@ def test_partial_failure_keeps_both_results_and_reuses_exact_digest(monkeypatch,
         return cluster
 
     monkeypatch.setattr(deploy, "Cluster", fake_cluster)
-    assert deploy.deploy_all(payload, policy, 7, str(secret)) == "partial"
+    preflight = Mock()
+    monkeypatch.setattr(deploy, "check_context", preflight)
+    assert deploy.deploy_all(payload, policy, 7, str(secret), "CLOUD") == "partial"
+    assert preflight.call_count == 2
     report = json.loads(Path("artifacts/deployment-result.json").read_text())
     assert [row["status"] for row in report["providers"]] == ["succeeded", "failed"]
     assert report["providers"][1]["error"]["stage"] == "HTTP health"
@@ -250,11 +256,73 @@ def test_missing_pull_credential_fails_before_cluster_access(monkeypatch, tmp_pa
     cluster = Mock()
     monkeypatch.setattr(deploy, "Cluster", cluster)
     with pytest.raises(PipelineError, match="read-only GHCR image-pull"):
-        deploy.deploy_all(payload, policy, 7, "missing-config")
+        deploy.deploy_all(payload, policy, 7, "missing-config", "CLOUD")
     cluster.assert_not_called()
     result = json.loads(Path("artifacts/deployment-result.json").read_text())
     assert result["status"] == "failed"
     assert all(row["status"] == "not_run" for row in result["providers"])
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_local_deploy_calls_one_target_and_has_no_provider_rows(monkeypatch, tmp_path, policy, payload, failed):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(deploy, "pull_config", Mock(return_value="test"))
+    preflight = Mock()
+    monkeypatch.setattr(deploy, "check_context", preflight)
+    apply = Mock()
+    monkeypatch.setattr(deploy, "Cluster", Mock())
+
+    def finish(_cluster, identity, config, data, _auth, row):
+        assert identity.provider == "local"
+        assert set(config.target_providers) == {Provider.AWS, Provider.OCI}
+        assert data["image_digest"] == DIGEST
+        row.update(status="failed" if failed else "succeeded", readiness_status="ready",
+                   health_status="failed" if failed else "healthy")
+
+    apply.side_effect = finish
+    monkeypatch.setattr(deploy, "deploy_provider", apply)
+    outcome = "failed" if failed else "succeeded"
+    assert deploy.deploy_all(payload, policy, 7, "unused", "LOCAL") == outcome
+    preflight.assert_called_once_with("kind-demo", None)
+    apply.assert_called_once()
+    deploy.Cluster.assert_called_once()
+    assert deploy.Cluster.call_args.args[0].provider == "local"
+    report = json.loads(Path("artifacts/deployment-result.json").read_text())
+    assert report["local"]["status"] == outcome
+    assert "provider" not in report["local"] and "providers" not in report
+    assert report["local"]["namespace"].startswith("cf-evaluation-local-")
+
+
+def test_cloud_requires_all_requested_targets_and_never_uses_local(monkeypatch, tmp_path, policy, payload):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(deploy, "pull_config", Mock())
+    monkeypatch.setattr(deploy, "check_context", Mock())
+    monkeypatch.setattr(deploy, "Cluster", Mock())
+    policy.cloud_targets.pop(Provider.OCI)
+    with pytest.raises(PipelineError, match="Cloud infrastructure is not configured or ready"):
+        deploy.deploy_all(payload, policy, 7, "unused", "CLOUD")
+    deploy.Cluster.assert_not_called()
+    deploy.check_context.assert_not_called()
+    report = json.loads(Path("artifacts/deployment-result.json").read_text())
+    assert report["error_code"] == "cloud_unavailable"
+    assert {row["status"] for row in report["providers"]} == {"not_run"}
+    with pytest.raises(PipelineError, match="EXECUTION_MODE"):
+        deploy.deploy_all(payload, policy, 7, "unused", "SIMULATED")
+
+
+@pytest.mark.parametrize(("name", "server", "skip_tls"), [
+    ("kind-aliased", "https://eks.example.test", False),
+    ("eks-demo", "https://127.0.0.1:6443", False),
+    ("eks-demo", "https://eks.example.test", True),
+])
+def test_cloud_preflight_rejects_kind_wrong_endpoint_and_disabled_tls(monkeypatch, name, server, skip_tls):
+    runner = Mock(return_value=json.dumps({"clusters": [
+        {"name": name, "cluster": {"server": server, "insecure-skip-tls-verify": skip_tls}},
+    ]}))
+    monkeypatch.setattr(deploy, "run", runner)
+    with pytest.raises(PipelineError):
+        deploy.check_context("eks-demo", "https://eks.example.test")
+    assert runner.call_count == 1
 
 
 def test_test_container_exit_blocks_publication_and_cleans_exact_container(monkeypatch, tmp_path, payload):

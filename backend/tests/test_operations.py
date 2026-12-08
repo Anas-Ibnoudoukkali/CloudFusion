@@ -1,10 +1,12 @@
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from uuid import UUID, uuid4
+from types import SimpleNamespace
 
 import pytest
 
 from app.models.entities import Application, Deployment, Evaluation
+from app.main import app
 from app.models.status import CompatibilityStatus, EvaluationStatus
 
 EVALUATIONS = "/api/v1/evaluations"
@@ -15,8 +17,17 @@ DIGEST = "sha256:" + "a" * 64
 
 
 @pytest.fixture
-def evaluation(client, registered_application):
-    response = client.post(EVALUATIONS, json={"application_id": registered_application["id"]})
+def cloud_client(client, monkeypatch):
+    # TestClient's lifespan has already started with the integration disabled.
+    monkeypatch.setattr(app.state, "settings", SimpleNamespace(
+        jenkins_enabled=True, jenkins_workflow_timeout=90, jenkins_cloud_enabled=True,
+    ))
+    return client
+
+
+@pytest.fixture
+def evaluation(cloud_client, registered_application):
+    response = cloud_client.post(EVALUATIONS, json={"application_id": registered_application["id"], "execution_mode": "CLOUD"})
     assert response.status_code == 201, response.text
     return response.json()
 
@@ -76,9 +87,9 @@ def test_evaluation_creation_and_snapshot(client, application_payload, evaluatio
     assert all(result["estimated_cost"] is None for result in report["results"])
 
 
-def test_evaluation_registers_only_requested_providers(client, registered_application):
-    response = client.post(EVALUATIONS, json={
-        "application_id": registered_application["id"], "providers": ["OCI"],
+def test_evaluation_registers_only_requested_providers(cloud_client, registered_application):
+    response = cloud_client.post(EVALUATIONS, json={
+        "application_id": registered_application["id"], "providers": ["OCI"], "execution_mode": "CLOUD",
     })
     assert response.status_code == 201
     assert response.json()["providers"] == ["OCI"]
@@ -95,7 +106,7 @@ def test_evaluation_rejects_bad_configuration_and_provider_selection(
     ).status_code == 200
     for providers in ([], ["OCI"], ["GCP"], ["AWS", "AWS"]):
         response = client.post(EVALUATIONS, json={
-            "application_id": application_id, "providers": providers,
+            "application_id": application_id, "providers": providers, "execution_mode": "CLOUD",
         })
         assert response.status_code == 422
 

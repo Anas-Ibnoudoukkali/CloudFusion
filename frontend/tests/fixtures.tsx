@@ -15,7 +15,7 @@ export const config: ApplicationConfig = {
 }
 export const application: Application = { ...config, id: applicationId, created_at: timestamp, updated_at: timestamp }
 export const evaluation: Evaluation = {
-  id: evaluationId, application_id: applicationId, status: 'PENDING', providers: ['AWS', 'OCI'],
+  id: evaluationId, application_id: applicationId, status: 'PENDING', execution_mode: 'CLOUD', providers: ['AWS', 'OCI'],
   configuration_snapshot: config, git_commit: null, image_digest: null,
   created_at: timestamp, started_at: null, completed_at: null,
 }
@@ -25,6 +25,7 @@ export const deployment: Deployment = {
 }
 export const report: EvaluationReport = {
   ...evaluation,
+  local_preparation: null,
   status: 'PARTIAL',
   started_at: timestamp,
   completed_at: '2026-05-04T10:21:00Z',

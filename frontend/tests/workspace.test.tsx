@@ -1,7 +1,7 @@
 import { screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { expect, it } from 'vitest'
-import { config, evaluation, evaluationId, renderApp, stubApi } from './fixtures'
+import { application, applicationId, config, digest, evaluation, evaluationId, renderApp, stubApi } from './fixtures'
 
 it('renders the empty dashboard and navigates through the workspace', async () => {
   const user = userEvent.setup()
@@ -71,4 +71,41 @@ it('loads persisted preparation outcomes and keeps benchmark results pending aft
   view.unmount()
   renderApp(`/evaluations/${evaluationId}`)
   expect(await screen.findByText('cf-evaluation-aws-example')).toBeVisible()
+})
+
+it('submits local validation without sending configured cloud providers', async () => {
+  let submitted: unknown
+  stubApi({
+    '/applications': [application],
+    'POST /evaluations': (init?: RequestInit) => {
+      submitted = JSON.parse(String(init?.body))
+      return Response.json({ ...evaluation, execution_mode: 'LOCAL', providers: [] })
+    },
+  })
+  const user = userEvent.setup()
+  renderApp(`/evaluations/new?application=${applicationId}`)
+  expect(await screen.findByLabelText('Execution mode')).toHaveValue('LOCAL')
+  await user.selectOptions(screen.getByLabelText('Execution mode'), 'CLOUD')
+  expect(screen.getByRole('checkbox', { name: 'AWS' })).toBeVisible()
+  await user.selectOptions(screen.getByLabelText('Execution mode'), 'LOCAL')
+  expect(screen.queryByRole('checkbox', { name: 'AWS' })).toBeNull()
+  await user.click(screen.getByRole('button', { name: 'Request evaluation' }))
+  expect(submitted).toEqual({ application_id: applicationId, execution_mode: 'LOCAL' })
+})
+
+it('displays a single provider-neutral result for local validation', async () => {
+  const local = { ...evaluation, execution_mode: 'LOCAL', status: 'LOCAL_VALIDATED', providers: [], image_digest: digest }
+  stubApi({
+    [`/evaluations/${evaluationId}`]: local,
+    [`/evaluations/${evaluationId}/report`]: { ...local, results: [], local_preparation: {
+      namespace: 'cf-evaluation-local-test', status: 'succeeded', readiness_status: 'ready',
+      health_status: 'healthy', rollback_status: 'not_needed', failure_stage: null,
+    } },
+  })
+  renderApp(`/evaluations/${evaluationId}`)
+  expect(await screen.findByRole('heading', { name: 'Local validation result' })).toBeVisible()
+  expect(screen.getByText('Healthy')).toBeVisible()
+  expect(screen.getByText('cf-evaluation-local-test')).toBeVisible()
+  expect(screen.queryByRole('heading', { name: /^(AWS|OCI)$/ })).toBeNull()
+  expect(screen.queryByRole('link', { name: 'Open comparison report' })).toBeNull()
 })
