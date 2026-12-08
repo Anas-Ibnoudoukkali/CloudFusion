@@ -158,6 +158,19 @@ def test_rejects_provider_outside_application_configuration(identity, applicatio
         resource_quota_manifest(identity, config)
 
 
+def test_local_evaluation_quota_accepts_application_with_both_cloud_providers(identity, application):
+    local = replace(identity, provider="local")
+    assert application.target_providers == [Provider.AWS, Provider.OCI]
+
+    quota = resource_quota_manifest(local, application)
+
+    assert quota["metadata"]["namespace"] == namespace_name(local)
+    assert quota["metadata"]["labels"] == namespace_manifest(local)["metadata"]["labels"]
+    assert quota["metadata"]["labels"]["cloudfusion.io/target"] == "local"
+    assert "cloudfusion.io/provider" not in quota["metadata"]["labels"]
+    assert quota["spec"]["hard"] == resource_quota_hard(application)
+
+
 @pytest.mark.parametrize("replicas", [0, 11])
 def test_rejects_invalid_copied_replica_count(application, replicas):
     with pytest.raises(ValidationError, match="replicas"):

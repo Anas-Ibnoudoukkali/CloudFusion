@@ -98,7 +98,7 @@ def resource_quota_manifest(
     previous_config: ApplicationConfig | None = None,
 ) -> dict[str, object]:
     target = _validated(config)
-    if identity.provider not in target.target_providers:
+    if identity.provider != "local" and identity.provider not in target.target_providers:
         raise ValueError("The workload provider must be configured for the application")
     return {
         "apiVersion": "v1",

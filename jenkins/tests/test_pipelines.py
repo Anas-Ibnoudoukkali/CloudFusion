@@ -269,28 +269,46 @@ def test_local_deploy_calls_one_target_and_has_no_provider_rows(monkeypatch, tmp
     monkeypatch.setattr(deploy, "pull_config", Mock(return_value="test"))
     preflight = Mock()
     monkeypatch.setattr(deploy, "check_context", preflight)
-    apply = Mock()
-    monkeypatch.setattr(deploy, "Cluster", Mock())
+    cluster = Mock(spec=deploy.Cluster)
+    cluster.existing_release.return_value = None
+    cluster.deploy.side_effect = lambda path: setattr(cluster, "values", yaml.safe_load(path.read_text()))
+    cluster.diagnostics.return_value = []
+    cluster.rollback.return_value = "new_release_removed"
+    if failed:
+        cluster.health.side_effect = PipelineError("HTTP health failed")
+    factory = Mock(return_value=cluster)
+    monkeypatch.setattr(deploy, "Cluster", factory)
 
-    def finish(_cluster, identity, config, data, _auth, row):
-        assert identity.provider == "local"
-        assert set(config.target_providers) == {Provider.AWS, Provider.OCI}
-        assert data["image_digest"] == DIGEST
-        row.update(status="failed" if failed else "succeeded", readiness_status="ready",
-                   health_status="failed" if failed else "healthy")
-
-    apply.side_effect = finish
-    monkeypatch.setattr(deploy, "deploy_provider", apply)
+    assert payload["application_config"]["target_providers"] == ["AWS", "OCI"]
     outcome = "failed" if failed else "succeeded"
     assert deploy.deploy_all(payload, policy, 7, "unused", "LOCAL") == outcome
     preflight.assert_called_once_with("kind-demo", None)
-    apply.assert_called_once()
-    deploy.Cluster.assert_called_once()
-    assert deploy.Cluster.call_args.args[0].provider == "local"
+    factory.assert_called_once()
+    identity, context, _ = factory.call_args.args
+    assert identity.provider == "local"
+    assert context == "kind-demo"
+    cluster.ensure_namespace.assert_called_once_with()
+    cluster.ensure_quota.assert_called_once()
+    quota = cluster.ensure_quota.call_args.args[0]
+    assert quota["metadata"]["labels"]["cloudfusion.io/target"] == "local"
+    assert quota["spec"]["hard"]["pods"] == "2"
+    cluster.deploy.assert_called_once()
+    assert cluster.values["image"]["digest"] == DIGEST
+    cluster.kube.assert_called_once_with("rollout", "status", "deployment/app-workload", "--timeout=90s", timeout=100)
+    cluster.health.assert_called_once()
     report = json.loads(Path("artifacts/deployment-result.json").read_text())
     assert report["local"]["status"] == outcome
+    assert report["local"]["readiness_status"] == "ready"
+    assert report["local"]["health_status"] == ("failed" if failed else "healthy")
     assert "provider" not in report["local"] and "providers" not in report
     assert report["local"]["namespace"].startswith("cf-evaluation-local-")
+    assert quota["metadata"]["namespace"] == report["local"]["namespace"]
+    if failed:
+        cluster.rollback.assert_called_once_with(None)
+        assert report["local"]["error"]["stage"] == "HTTP health"
+        assert report["local"]["rollback_status"] == "new_release_removed"
+    else:
+        cluster.rollback.assert_not_called()
 
 
 def test_cloud_requires_all_requested_targets_and_never_uses_local(monkeypatch, tmp_path, policy, payload):
