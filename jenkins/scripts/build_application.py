@@ -1,11 +1,13 @@
 """Validate, build, smoke-test and publish a trusted application."""
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import signal
 import sys
+import tarfile
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,7 +17,7 @@ from app.models.status import ExecutionMode
 from app.schemas.applications import cpu_millicores, memory_mebibytes, safe_path
 from app.services.image_platforms import AMD64, LINUX_AMD64, cloud_platforms
 from pipeline_common import (
-    ARTIFACTS, SHA, WORK, Interrupted, PipelineError, Policy, bounded, http_healthy, image_repository,
+    ARTIFACTS, DIGEST, SHA, WORK, Interrupted, PipelineError, Policy, bounded, http_healthy, image_repository,
     image_tag, load_json, process_env, require_digest, run, timestamp, uuid_value,
     validated_config, workload_ids, write_json,
 )
@@ -124,6 +126,98 @@ def clone():
     print(f"Resolved commit {state['commit_sha']}", flush=True)
 
 
+def buildx_digests(path):
+    try:
+        metadata = load_json(path)
+    except FileNotFoundError:
+        raise PipelineError("Buildx metadata file is missing after the build") from None
+    except OSError:
+        raise PipelineError("Buildx metadata file could not be read") from None
+    except (ValueError, RecursionError):
+        raise PipelineError("Buildx metadata file does not contain valid JSON") from None
+    if not isinstance(metadata, dict):
+        raise PipelineError("Buildx metadata must be a JSON object")
+
+    descriptor = metadata.get("containerimage.descriptor", {})
+    if not isinstance(descriptor, dict):
+        raise PipelineError("Buildx metadata containerimage.descriptor must be an object")
+    annotations = descriptor.get("annotations", {})
+    if not isinstance(annotations, dict):
+        raise PipelineError("Buildx metadata containerimage.descriptor annotations must be an object")
+
+    def read_digest(fields, key, name=None):
+        if key not in fields:
+            return None
+        value = fields[key]
+        if not isinstance(value, str) or not DIGEST.fullmatch(value):
+            raise PipelineError(f"Buildx metadata {name or key} is not a canonical SHA-256 digest")
+        return value
+
+    config = read_digest(metadata, "containerimage.config.digest")
+    annotated = read_digest(annotations, "config.digest", "descriptor annotation config.digest")
+    if config and annotated and config != annotated:
+        raise PipelineError("Buildx metadata contains conflicting image config digests")
+
+    exported = read_digest(metadata, "containerimage.digest")
+    described = read_digest(descriptor, "digest", "containerimage.descriptor digest")
+    if exported and described and exported != described:
+        raise PipelineError("Buildx metadata contains conflicting exported image digests")
+    return config or annotated, exported or described
+
+
+def inspect_loaded_image(tag, build_id, env):
+    try:
+        info = json.loads(run(["docker", "image", "inspect", "--format", "{{json .}}", tag], env=env))
+    except Interrupted:
+        raise
+    except PipelineError:
+        raise PipelineError("Could not inspect the loaded image") from None
+    except ValueError:
+        raise PipelineError("Docker returned invalid JSON when inspecting the loaded image") from None
+    if not isinstance(info, dict) or not isinstance(info.get("Config"), dict):
+        raise PipelineError("Docker inspection did not return a loaded image config object")
+    if info.get("Os") != "linux" or info.get("Architecture") != AMD64:
+        raise PipelineError("Loaded image does not match linux/amd64")
+    labels = info["Config"].get("Labels")
+    if not isinstance(labels, dict) or labels.get(LABEL) != build_id:
+        raise PipelineError("Loaded image does not have the run ownership label")
+    if not isinstance(info.get("Id"), str) or not DIGEST.fullmatch(info["Id"]):
+        raise PipelineError("Docker inspection did not return a canonical loaded image ID")
+    return info
+
+
+def saved_config_digest(image_id, archive, env):
+    try:
+        run(["docker", "image", "save", "--output", str(archive), image_id], timeout=180, env=env)
+    except Interrupted:
+        raise
+    except PipelineError:
+        raise PipelineError("Could not save the loaded image to verify its config digest") from None
+
+    # A local image ID can identify a manifest. Hash the actual config bytes
+    # exported for that immutable ID whenever Buildx provides no usable link.
+    try:
+        with tarfile.open(archive, "r:") as saved:
+            def read_member(name):
+                member = saved.getmember(name)
+                if not member.isfile() or not 0 < member.size <= 16 * 1024 * 1024:
+                    raise ValueError
+                with saved.extractfile(member) as stream:
+                    return stream.read()
+
+            manifest = json.loads(read_member("manifest.json"))
+            if (not isinstance(manifest, list) or len(manifest) != 1 or not isinstance(manifest[0], dict)
+                    or not isinstance(manifest[0].get("Config"), str)):
+                raise ValueError
+            config_bytes = read_member(manifest[0]["Config"])
+            config = json.loads(config_bytes)
+            if not isinstance(config, dict) or config.get("os") != "linux" or config.get("architecture") != AMD64:
+                raise PipelineError("Saved image config does not match linux/amd64")
+            return "sha256:" + hashlib.sha256(config_bytes).hexdigest()
+    except (KeyError, OSError, ValueError, RecursionError, tarfile.TarError):
+        raise PipelineError("Saved image archive did not provide one readable image config") from None
+
+
 def build():
     state = load_json(STATE)
     cloud = state.get("execution_mode") == "CLOUD"
@@ -141,32 +235,33 @@ def build():
                  *(["--metadata-file", str(metadata)] if cloud else []),
                  "--label", f"{LABEL}={state['build_id']}", "--tag", tag,
                  "--file", str(dockerfile), str(context)], timeout=900, env=env, stream=True)
-            if cloud:
-                state["built_image"] = {
-                    "config_digest": require_digest(load_json(metadata)["containerimage.config.digest"]),
-                    "image_id": require_digest(run(["docker", "image", "inspect", "--format", "{{.Id}}", tag],
-                                                   env=env).strip()),
-                }
-                write_json(STATE, state)
         except Interrupted:
             raise
         except PipelineError as error:
             raise PipelineError("Build failed for linux/amd64. Check application and base-image support.") from error
+        if cloud:
+            config_digest, exported_digest = buildx_digests(metadata)
+            image_id = inspect_loaded_image(tag, state["build_id"], env)["Id"]
+            if config_digest is None:
+                print("Buildx metadata omitted the image config digest. Verifying the loaded image config.", flush=True)
+            if config_digest is None or image_id not in (config_digest, exported_digest):
+                verified = saved_config_digest(image_id, Path(docker_config) / "loaded-image.tar", env)
+                if config_digest is not None and config_digest != verified:
+                    raise PipelineError("Buildx metadata image config digest does not match the loaded image config")
+                config_digest = verified
+            state["built_image"] = {"config_digest": config_digest, "image_id": image_id}
+            write_json(STATE, state)
 
 
 def smoke_test(state, cfg, env):
     tag = tag_ref(state)
-    info = json.loads(run(["docker", "image", "inspect", "--format", "{{json .}}", tag], env=env))
-    if info.get("Os") != "linux" or info.get("Architecture") != AMD64:
-        raise PipelineError("Loaded image does not match linux/amd64")
-    if (info["Config"].get("Labels") or {}).get(LABEL) != state["build_id"]:
-        raise PipelineError("Refusing to test an image without the run ownership label")
+    info = inspect_loaded_image(tag, state["build_id"], env)
     user = info["Config"].get("User", "").split(":")[0]
     if not user.isascii() or not user.isdecimal() or int(user) < 1:
         raise PipelineError("The image must declare a numeric non-root USER for the Helm workload")
     if info["Config"].get("Volumes"):
         raise PipelineError("The image declares Docker volumes, which CloudFusion V1 does not support")
-    image_id = require_digest(info["Id"])
+    image_id = info["Id"]
     if state.get("execution_mode") == "CLOUD" and image_id != state["built_image"]["image_id"]:
         raise PipelineError("The loaded image no longer matches the Buildx result")
     cpu = cpu_millicores(cfg.resources.cpu_limit)
@@ -339,7 +434,7 @@ def main():
     try:
         actions[selected]()
     except (PipelineError, KeyError, OSError, ValueError) as error:
-        message = str(error) if isinstance(error, PipelineError) else "Invalid or missing pipeline data"
+        message = str(error) if isinstance(error, PipelineError) else f"Invalid or missing pipeline data in {selected} stage"
         if selected == "publish":
             message = f"GHCR publish failed: {message}. Check package permissions and registry access."
         print(message, file=sys.stderr)

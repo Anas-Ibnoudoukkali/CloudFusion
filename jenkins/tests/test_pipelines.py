@@ -1,5 +1,9 @@
 import base64
+import hashlib
+import io
 import json
+import sys
+import tarfile
 from pathlib import Path
 from unittest.mock import Mock
 from uuid import UUID
@@ -387,27 +391,192 @@ def test_registry_mismatch_never_writes_a_publish_artifact(monkeypatch, tmp_path
     assert not Path(runner.call_args.kwargs["env"]["DOCKER_CONFIG"]).exists()
 
 
-@pytest.mark.parametrize("mode", ["LOCAL", "CLOUD"])
-def test_build_loads_one_native_amd64_image(monkeypatch, tmp_path, payload, mode):
+@pytest.fixture
+def build_workspace(monkeypatch, tmp_path, payload):
     monkeypatch.chdir(tmp_path)
     (build.WORK / "source").mkdir(parents=True)
     (build.WORK / "source" / "Dockerfile").write_text("FROM scratch")
+    return {**payload, "execution_mode": "CLOUD", "attempts": 1, "delay": 1, "timeout": 2}
+
+
+def loaded_image(image_id=DIGEST):
+    return {"Id": image_id, "Os": "linux", "Architecture": "amd64",
+            "Config": {"Labels": {build.LABEL: BUILD}, "User": "101"}}
+
+
+def write_buildx_metadata(command, metadata):
+    write_json(Path(command[command.index("--metadata-file") + 1]), metadata)
+
+
+@pytest.mark.parametrize("mode", ["LOCAL", "CLOUD"])
+def test_build_loads_one_native_amd64_image(monkeypatch, build_workspace, mode):
+    state = {**build_workspace, "execution_mode": mode}
+    config_digest = "sha256:" + "2" * 64
 
     def docker(command, **_kwargs):
-        if "--metadata-file" in command:
-            write_json(Path(command[command.index("--metadata-file") + 1]), {"containerimage.config.digest": DIGEST})
-        return DIGEST
+        if command[:3] == ["docker", "buildx", "build"]:
+            assert ("--metadata-file" in command) == (mode == "CLOUD")
+            if mode == "CLOUD":
+                write_buildx_metadata(command, {
+                    "buildx.build.ref": "default/default/cachedbuild",
+                    "containerimage.config.digest": config_digest,
+                    "containerimage.digest": DIGEST,
+                    "containerimage.descriptor": {"mediaType": "application/vnd.oci.image.manifest.v1+json",
+                                                  "digest": DIGEST, "size": 506},
+                })
+            return ""
+        assert command[:3] == ["docker", "image", "inspect"]
+        return json.dumps(loaded_image())
 
     runner = Mock(side_effect=docker)
     monkeypatch.setattr(build, "run", runner)
-    write_json(build.STATE, {**payload, "execution_mode": mode})
+    write_json(build.STATE, state)
     build.build()
     commands = [call.args[0] for call in runner.call_args_list if "buildx" in call.args[0]]
     assert len(commands) == 1
     command = commands[0]
     assert command[command.index("--platform") + 1] == "linux/amd64"
     assert "--load" in command
-    assert command[command.index("--tag") + 1] == build.tag_ref(payload)
+    assert command[command.index("--tag") + 1] == build.tag_ref(state)
+    saved = json.loads(build.STATE.read_text())
+    if mode == "CLOUD":
+        assert saved["built_image"] == {"image_id": DIGEST, "config_digest": config_digest}
+    else:
+        assert runner.call_count == 1 and "built_image" not in saved
+
+
+@pytest.mark.parametrize("annotation_present", [True, False], ids=["descriptor-annotation", "no-config-digest"])
+def test_cloud_tracks_the_tested_config_when_top_level_digest_is_absent(
+    monkeypatch, build_workspace, policy, annotation_present,
+):
+    state = build_workspace
+    image_id = "sha256:" + "5" * 64
+    config = json.dumps({"architecture": "amd64", "os": "linux",
+                         "config": loaded_image()["Config"], "rootfs": {"type": "layers", "diff_ids": []}}).encode()
+    config_digest = "sha256:" + hashlib.sha256(config).hexdigest()
+    descriptor = {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": image_id, "size": 506}
+    if annotation_present:
+        descriptor["annotations"] = {"config.digest": config_digest}
+    container = "c" * 64
+    saved_archives = []
+
+    def docker_build(command, **_kwargs):
+        match command[:3]:
+            case ["docker", "buildx", "build"]:
+                write_buildx_metadata(command, {"buildx.build.ref": "default/default/missingconfigkey",
+                                                "containerimage.digest": image_id,
+                                                "containerimage.descriptor": descriptor})
+                return ""
+            case ["docker", "image", "inspect"]:
+                return json.dumps(loaded_image(image_id))
+            case ["docker", "image", "save"]:
+                assert not annotation_present and command[-1] == image_id
+                path = Path(command[4])
+                saved_archives.append(path)
+                config_path = f"blobs/sha256/{config_digest.split(':')[1]}"
+                manifest = [{"Config": config_path, "RepoTags": [build.tag_ref(state)], "Layers": []}]
+                with tarfile.open(path, "w") as archive:
+                    for name, data in (("manifest.json", json.dumps(manifest).encode()), (config_path, config)):
+                        member = tarfile.TarInfo(name)
+                        member.size = len(data)
+                        archive.addfile(member, io.BytesIO(data))
+                return ""
+            case _:
+                pytest.fail(f"Unexpected mocked build command {command[:3]}")
+
+    write_json(build.STATE, state)
+    monkeypatch.setattr(build, "run", docker_build)
+    build.build()
+    assert json.loads(build.STATE.read_text())["built_image"] == {"image_id": image_id, "config_digest": config_digest}
+    assert len(saved_archives) == (0 if annotation_present else 1)
+    assert all(not path.exists() for path in saved_archives)
+
+    smoke = Mock(side_effect=["x86_64", json.dumps(loaded_image(image_id)), container, container,
+                              "127.0.0.1:41000", "true", "true", container, ""])
+    monkeypatch.setattr(build, "run", smoke)
+    monkeypatch.setattr(build, "http_healthy", Mock(return_value=True))
+    build.test_application()
+    assert smoke.call_args_list[2].args[0][-1] == image_id
+
+    monkeypatch.setenv("CF_GHCR_USER", "test-user")
+    monkeypatch.setenv("CF_GHCR_TOKEN", "fake-secret")
+    manifest = {"mediaType": descriptor["mediaType"], "config": {"digest": config_digest}}
+    publisher = Mock(side_effect=["", image_id, f"digest: {DIGEST}", json.dumps({"digest": DIGEST}), json.dumps(manifest)])
+    monkeypatch.setattr(build, "run", publisher)
+    build.publish()
+    artifact = json.loads((build.ARTIFACTS / "build-result.json").read_text())
+    assert artifact["platforms"]["linux/amd64"] == {
+        "manifest_digest": DIGEST, "config_digest": config_digest, "smoke_test": "native",
+    }
+    assert publisher.call_args.args[0][-1] == artifact["image_reference"] == state["image_reference"]
+    deploy.validate_artifact(artifact, policy, 7, "CLOUD")
+
+
+@pytest.mark.parametrize(("content", "expected"), [
+    (None, "metadata file is missing"),
+    (b'{"secret-looking-value":', "valid JSON"),
+    (b'\xff', "valid JSON"),
+    (b'["secret-looking-value"]', "must be a JSON object"),
+    (b'{"containerimage.config.digest": "secret-looking-value"}', "containerimage.config.digest is not a canonical"),
+    (b'{"containerimage.config.digest": null}', "containerimage.config.digest is not a canonical"),
+    (b'{"containerimage.descriptor": "secret-looking-value"}', "containerimage.descriptor must be an object"),
+    (b'{"containerimage.descriptor": {"annotations": []}}', "annotations must be an object"),
+    (json.dumps({"containerimage.config.digest": DIGEST, "containerimage.descriptor": {
+        "annotations": {"config.digest": "sha256:" + "2" * 64},
+    }}).encode(), "conflicting image config digests"),
+])
+def test_build_reports_metadata_errors_without_showing_metadata(monkeypatch, build_workspace, capsys, content, expected):
+    write_json(build.STATE, build_workspace)
+
+    def docker(command, **_kwargs):
+        assert command[:3] == ["docker", "buildx", "build"]
+        if content is not None:
+            Path(command[command.index("--metadata-file") + 1]).write_bytes(content)
+
+    runner = Mock(side_effect=docker)
+    monkeypatch.setattr(build, "run", runner)
+    monkeypatch.setattr(sys, "argv", ["build_application.py", "build"])
+    monkeypatch.setattr(build.signal, "signal", Mock())
+    assert build.main() == 1
+    error = capsys.readouterr().err
+    assert expected in error and "secret-looking-value" not in error
+    assert "Invalid or missing pipeline data" not in error
+    assert "built_image" not in json.loads(build.STATE.read_text())
+    runner.assert_called_once()
+
+
+def test_cloud_build_rejects_missing_digest_when_archive_cannot_prove_config(monkeypatch, build_workspace):
+    write_json(build.STATE, build_workspace)
+
+    def docker(command, **_kwargs):
+        if command[:3] == ["docker", "buildx", "build"]:
+            write_buildx_metadata(command, {"buildx.build.ref": "default/default/build", "containerimage.digest": DIGEST})
+        elif command[:3] == ["docker", "image", "inspect"]:
+            return json.dumps(loaded_image())
+        else:
+            assert command[:3] == ["docker", "image", "save"]
+            Path(command[4]).write_bytes(b"invalid tar content")
+
+    monkeypatch.setattr(build, "run", docker)
+    with pytest.raises(PipelineError, match="did not provide one readable image config"):
+        build.build()
+    assert "built_image" not in json.loads(build.STATE.read_text())
+
+
+def test_cloud_build_rejects_non_amd64_image_before_recording_digest(monkeypatch, build_workspace):
+    write_json(build.STATE, build_workspace)
+
+    def docker(command, **_kwargs):
+        if command[:3] == ["docker", "buildx", "build"]:
+            write_buildx_metadata(command, {"buildx.build.ref": "default/default/build", "containerimage.digest": DIGEST})
+            return ""
+        assert command[:3] == ["docker", "image", "inspect"]
+        return json.dumps({**loaded_image(), "Architecture": "arm64"})
+
+    monkeypatch.setattr(build, "run", docker)
+    with pytest.raises(PipelineError, match="does not match linux/amd64"):
+        build.build()
+    assert "built_image" not in json.loads(build.STATE.read_text())
 
 
 @pytest.mark.parametrize("mode", ["LOCAL", "CLOUD"])

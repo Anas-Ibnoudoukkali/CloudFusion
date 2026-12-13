@@ -92,7 +92,9 @@ Repositories use `ghcr.io/<owner>/cloudfusion-<application-uuid-hex>`. The tag c
 
 Jenkins uses the default Buildx builder on the existing amd64 Docker host. Each build loads one linux/amd64 image and runs the restricted loopback HTTP smoke test once. Use the same amd64 daemon for the build and smoke test. [Docker Buildx build and load](https://docs.docker.com/reference/cli/docker/buildx/build/)
 
-For CLOUD, the job pushes that tested image and verifies the registry tag against the push-reported manifest digest. It then reads the manifest by digest, checks the media type and compares the image config digest to Buildx metadata. A registry read can retry twice. Invalid metadata or a digest mismatch fails validation. The version 2 build artifact records one native linux/amd64 manifest and its config digest. LOCAL retains its version 1 artifact.
+For CLOUD, the job verifies the loaded image's architecture and build label before recording its ID and config digest. Buildx can report the config digest directly or through a descriptor annotation. If the metadata omits it, the job saves the verified local image by immutable ID to a temporary archive and hashes the actual config bytes. Invalid metadata and conflicting config digests fail with a specific error. Only the loaded image captured at build time can pass the smoke test and publish.
+
+The job verifies the registry tag against the push-reported manifest digest, then reads the manifest by digest and verifies its media type and config digest. A registry read can retry twice. The version 2 build artifact records one native linux/amd64 manifest and its config digest. LOCAL retains its version 1 artifact.
 
 Set EXECUTION_MODE=CLOUD on the build and deploy jobs. Use a fresh build after updating Jenkins and the backend. Previously published mixed-architecture artifacts remain in Jenkins history. The active CLOUD validator expects single-platform evidence. To inspect a successful build, copy its image_reference from the archive while signed in to the registry.
 
