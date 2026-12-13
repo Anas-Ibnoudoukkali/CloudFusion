@@ -1,0 +1,10 @@
+**
+!agent/
+agent/**
+!agent/debian.sources
+!cloud-agent/
+cloud-agent/**
+!cloud-agent/Dockerfile
+!cloud-agent/aws-cli-signing-key.asc
+!cloud-agent/requirements.txt
+!cloud-agent/smoke-test.sh

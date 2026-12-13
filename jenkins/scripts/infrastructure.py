@@ -22,8 +22,15 @@ REVIEW = Path("artifacts/infrastructure-review.json")
 BACKENDS = {"AWS": "s3", "OCI": "oci"}
 ACTIONS = {"plan", "apply", "destroy"}
 EXCLUDED = (".terraform", "*.tfstate*", "*.tfvars*", "*.tfplan", ".env*", "*.pem", "*.key")
+INPUTS = {
+    "AWS": {"kubernetes_version", "api_endpoint_cidrs", "cluster_role_arn", "worker_role_arn",
+            "cluster_admin_principal_arn", "deployment_principal_arn"},
+    "OCI": {"compartment_id", "api_endpoint_cidrs", "kubernetes_version", "availability_domain",
+            "worker_image_id"},
+}
+OCI_WORKER_SIZING = {"worker_ocpus", "worker_memory_gib"}
 PLAN_TIMEOUT = 600
-APPLY_TIMEOUT = 1500
+APPLY_TIMEOUT = 3000
 
 
 class InfraError(RuntimeError):
@@ -69,14 +76,14 @@ def target_root(repo, provider):
         raise InfraError("Terraform root is missing or contains a symlink")
     if not any(file.is_file() and file.name != "backend.tf.json"
                and file.name.endswith((".tf", ".tf.json")) for file in root.iterdir()):
-        raise InfraError(f"Terraform configuration is missing for {provider}; add it in Phase 6")
+        raise InfraError(f"Terraform configuration is missing for {provider}")
     lock = root / ".terraform.lock.hcl"
     if lock.is_symlink() or not lock.is_file():
         raise InfraError("Commit the Terraform provider lockfile before running the pipeline")
     return root
 
 
-def backend_config(root, provider):
+def backend_config(root, provider, location):
     backend = BACKENDS[provider]
     backend_file = root / "backend.tf.json"
     if backend_file.is_symlink():
@@ -87,16 +94,45 @@ def backend_config(root, provider):
         raise InfraError(f"Configure the {backend} remote backend in backend.tf.json") from error
     if not isinstance(declaration, dict) or set(declaration) != {backend}:
         raise InfraError(f"The Terraform root requires exactly one {backend} backend")
-    config = declaration[backend]
+    defaults = {"encrypt": True, "use_lockfile": True} if provider == "AWS" else {}
+    if declaration[backend] != defaults:
+        raise InfraError("The checked-in backend must contain only the expected backend defaults")
     required = {"bucket", "key", "region"} | ({"namespace"} if provider == "OCI" else set())
-    extras = {"use_lockfile", "encrypt", "kms_key_id"} if provider == "AWS" else {"kms_key_id"}
-    if not isinstance(config, dict) or set(config) - required - extras or not all(
-        isinstance(config.get(key), str) and config[key].strip() for key in required
+    location_name = r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,254}"
+    object_key = r"[a-zA-Z0-9][a-zA-Z0-9_./-]{0,255}"
+    if not isinstance(location, dict) or set(location) != required or not all(
+        isinstance(value, str) and re.fullmatch(object_key if key == "key" else location_name, value)
+        for key, value in location.items()
     ):
-        raise InfraError("Set the explicit remote state location and keep credentials out of backend.tf.json")
-    if provider == "AWS" and (config.get("use_lockfile") is not True or config.get("encrypt") is not True):
-        raise InfraError("The S3 backend requires use_lockfile and encrypt to be true")
-    return config
+        raise InfraError("Supply the remote state bucket, key, region and OCI namespace in the operator file")
+    if any(part in ("", ".", "..") for part in location["key"].split("/")):
+        raise InfraError("The state key must be an explicit object path")
+    return defaults | location
+
+
+def operator_config(path, provider):
+    if Path(path).stat().st_size > 32768:
+        raise InfraError("The Jenkins operator JSON file exceeds 32 KiB")
+    document = read_json(Path(path))
+    if not isinstance(document, dict) or set(document) != {"backend", "variables"}:
+        raise InfraError("The operator JSON file must contain backend and variables objects")
+    variables = document["variables"]
+    required = INPUTS[provider]
+    optional = {"instance_type"} if provider == "AWS" else {"worker_shape"} | OCI_WORKER_SIZING
+    if not isinstance(variables, dict) or not required <= set(variables) <= required | optional:
+        raise InfraError("Set the provider inputs listed in its operator template")
+    cidrs = variables["api_endpoint_cidrs"]
+    if not isinstance(cidrs, list) or not cidrs or not all(isinstance(cidr, str) and cidr.strip() for cidr in cidrs):
+        raise InfraError("The operator file must supply a non-empty list of API endpoint CIDRs")
+    numeric = OCI_WORKER_SIZING if provider == "OCI" else set()
+    if provider == "OCI" and variables.get("worker_shape", "VM.Standard.E5.Flex") != "VM.Standard.E5.Flex":
+        raise InfraError("OCI requires the verified x86_64 VM.Standard.E5.Flex worker shape")
+    if any(type(variables[key]) is not int or variables[key] < 1 for key in numeric & variables.keys()):
+        raise InfraError("OCI worker OCPUs and memory must be positive whole numbers")
+    if not all(isinstance(value, str) and value.strip() for key, value in variables.items()
+               if key != "api_endpoint_cidrs" and key not in numeric):
+        raise InfraError("Provider inputs must be non-empty strings")
+    return document["backend"], variables
 
 
 def ignore_local(directory, names):
@@ -109,15 +145,19 @@ def ignore_local(directory, names):
     return ignored
 
 
-def prepare(repo, provider, action, revision):
+def prepare(repo, provider, action, revision, input_file):
     parameters(provider, action)
     root = target_root(repo, provider)
     if not re.fullmatch(r"[a-f0-9]{40}", revision):
         raise InfraError("Expected the exact CloudFusion SCM commit")
-    config = backend_config(root, provider)
+    location, variables = operator_config(input_file, provider)
+    config = backend_config(root, provider, location)
     private = Path(tempfile.mkdtemp(prefix="cloudfusion-tf-", dir="/tmp"))
     try:
         shutil.copytree(repo.resolve() / TERRAFORM_TREE, private / TERRAFORM_TREE, ignore=ignore_local)
+        staged_root = private / root.relative_to(repo.resolve())
+        write_json(staged_root / "backend.tf.json", {"terraform": {"backend": {BACKENDS[provider]: config}}})
+        write_json(private / "operator.tfvars.json", variables)
         (private / "home").mkdir(mode=0o700)
         (private / "terraform.rc").touch(mode=0o600)
         (private / "aws-config").touch(mode=0o600)
@@ -181,6 +221,7 @@ def commands(root, plan_file, action):
         "init": [*tf, "init", "-input=false", "-no-color", "-lockfile=readonly", "-lock-timeout=60s"],
         "validate": [*tf, "validate", "-no-color"],
         "plan": [*tf, "plan", "-input=false", "-no-color", "-lock-timeout=60s", "-detailed-exitcode",
+                 f"-var-file={plan_file.parent / 'operator.tfvars.json'}",
                  *(["-destroy"] if action == "destroy" else []), f"-out={plan_file}"],
         "show": [*tf, "show", "-json", str(plan_file)],
         "execute": [*tf, "apply", "-input=false", "-no-color", "-lock-timeout=60s", str(plan_file)],
@@ -335,7 +376,8 @@ def main():
             provider, action = parameters(os.environ.get("TARGET_PROVIDER"), os.environ.get("INFRA_ACTION"))
             report.update(provider=provider, action=action, stage=args.step)
             if args.step == "prepare":
-                private = prepare(REPO, provider, action, os.environ.get("CF_INFRA_REVISION", ""))
+                private = prepare(REPO, provider, action, os.environ.get("CF_INFRA_REVISION", ""),
+                                  credential_file(os.environ, "CF_INFRA_INPUTS"))
                 print(private)
             else:
                 private = checked_private(os.environ.get("CF_INFRA_DIR", ""))

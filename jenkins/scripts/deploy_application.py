@@ -16,6 +16,7 @@ import yaml
 
 from app.models.status import ExecutionMode
 from app.services.helm_values import map_helm_values
+from app.services.image_platforms import AMD64, cloud_platforms, runtime_digests
 from app.services.kubernetes_isolation import (
     WorkloadIdentity, namespace_manifest, namespace_name, resource_quota_manifest,
 )
@@ -30,8 +31,13 @@ PULL_SECRET = "cloudfusion-ghcr-pull"
 CHART = ROOT / "kubernetes/helm/application"
 
 
-def validate_artifact(data, policy, build_number):
-    if data["schema_version"] != 1 or data["status"] != "published" or data["build_number"] != build_number:
+def validate_artifact(data, policy, build_number, mode=ExecutionMode.LOCAL):
+    version = 2 if mode == ExecutionMode.CLOUD else 1
+    if type(data.get("schema_version")) is not int or data["schema_version"] != version:
+        raise PipelineError("Expected a verified single-platform linux/amd64 build for the selected mode")
+    if mode != ExecutionMode.CLOUD and (data.get("execution_mode") not in (None, "LOCAL") or "platforms" in data):
+        raise PipelineError("LOCAL requires a single-platform amd64 build artifact")
+    if data["status"] != "published" or type(data["build_number"]) is not int or data["build_number"] != build_number:
         raise PipelineError("Expected the published result from the selected build")
     config = validated_config(data["application_config"])
     policy.require_trusted(config)
@@ -41,6 +47,11 @@ def validate_artifact(data, policy, build_number):
     if (data["image_repository"] != repository or data["image_reference"] != f"{repository}@{digest}"
             or data["image_tag"] != image_tag(data["commit_sha"], data["build_id"])):
         raise PipelineError("Build artifact image repository, tag, or immutable reference is inconsistent")
+    if mode == ExecutionMode.CLOUD:
+        try:
+            cloud_platforms(data)
+        except ValueError as error:
+            raise PipelineError(str(error)) from None
     return config, application_id, operation_id
 
 
@@ -224,6 +235,33 @@ class Cluster:
         return observations
 
 
+def verify_cloud_runtime(cluster, data, replicas):
+    pods = json.loads(cluster.kube("get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE}", "-o", "json"))
+    expected = runtime_digests(data["platforms"])
+    image = data["image_reference"]
+    nodes, observed = {}, set()
+    active = [pod for pod in pods["items"] if not pod["metadata"].get("deletionTimestamp")]
+    if len(active) != replicas:
+        raise PipelineError("Runtime verification did not find the expected number of workload Pods")
+    for pod in active:
+        node = pod["spec"]["nodeName"]
+        if node not in nodes:
+            info = json.loads(cluster.kube("get", "node", node, "-o", "json"))["status"]["nodeInfo"]
+            nodes[node] = (info["operatingSystem"], info["architecture"])
+        if nodes[node] != ("linux", AMD64):
+            raise PipelineError("Workload is not running on the expected linux/amd64 worker")
+        images = [row["image"] for row in pod["spec"]["containers"] if row["name"] == "http"]
+        statuses = [row for row in pod["status"].get("containerStatuses", []) if row["name"] == "http"]
+        if images != [image] or len(statuses) != 1 or statuses[0].get("ready") is not True:
+            raise PipelineError("The workload container is not ready with the pinned image digest")
+        image_id = statuses[0].get("imageID", "").split("://", 1)[-1]
+        repository, separator, digest = image_id.rpartition("@")
+        if (separator and repository != data["image_repository"]) or digest not in expected:
+            raise PipelineError("Runtime image digest does not match the verified linux/amd64 image")
+        observed.add(digest)
+    return sorted(observed)
+
+
 def deploy_provider(cluster, identity, config, data, auth, result):
     prior = None
     changed = False
@@ -251,6 +289,10 @@ def deploy_provider(cluster, identity, config, data, auth, result):
         stage = "rollout readiness"
         cluster.kube("rollout", "status", f"deployment/app-{RELEASE}", "--timeout=90s", timeout=100)
         result["readiness_status"] = "ready"
+        if data.get("execution_mode") == "CLOUD":
+            stage = "runtime image verification"
+            result["runtime_image_digests"] = verify_cloud_runtime(cluster, data, config.replicas)
+            result["cpu_architecture"] = AMD64
         stage = "HTTP health"
         cluster.health(config)
         result["health_status"] = "healthy"
@@ -297,7 +339,7 @@ def deploy_all(data, policy, build_number, credential_path, mode):
         mode = ExecutionMode(mode)
     except ValueError:
         raise PipelineError("EXECUTION_MODE must be LOCAL or CLOUD") from None
-    config, app_id, op_id = validate_artifact(data, policy, build_number)
+    config, app_id, op_id = validate_artifact(data, policy, build_number, mode)
     local = mode == ExecutionMode.LOCAL
     if local and data["operation_kind"] != "evaluation":
         raise PipelineError("LOCAL mode requires an evaluation build artifact")

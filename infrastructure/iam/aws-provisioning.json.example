@@ -1,0 +1,104 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DiscoverParisInfrastructure",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:DescribeAvailabilityZones", "ec2:DescribeInstanceTypes", "ec2:DescribeInstanceTypeOfferings",
+        "ec2:DescribeVpcs", "ec2:DescribeVpcAttribute", "ec2:DescribeSubnets", "ec2:DescribeRouteTables",
+        "ec2:DescribeInternetGateways", "ec2:DescribeNetworkInterfaces", "ec2:DescribeSecurityGroups",
+        "ec2:DescribeTags", "eks:DescribeClusterVersions"
+      ],
+      "Resource": "*",
+      "Condition": {"StringEquals": {"aws:RequestedRegion": "eu-west-3"}}
+    },
+    {
+      "Sid": "CreateTaggedNetworkInParis",
+      "Effect": "Allow",
+      "Action": ["ec2:CreateVpc", "ec2:CreateSubnet", "ec2:CreateInternetGateway", "ec2:CreateRouteTable"],
+      "Resource": "*",
+      "Condition": {"StringEquals": {"aws:RequestedRegion": "eu-west-3", "aws:RequestTag/Project": "CloudFusion"}}
+    },
+    {
+      "Sid": "TagNetworkOnCreation",
+      "Effect": "Allow",
+      "Action": "ec2:CreateTags",
+      "Resource": "arn:aws:ec2:eu-west-3:<AWS_ACCOUNT_ID>:*",
+      "Condition": {"StringEquals": {
+        "ec2:CreateAction": ["CreateVpc", "CreateSubnet", "CreateInternetGateway", "CreateRouteTable"],
+        "aws:RequestTag/Project": "CloudFusion"
+      }}
+    },
+    {
+      "Sid": "ModifyTaggedNetwork",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:ModifyVpcAttribute", "ec2:ModifySubnetAttribute", "ec2:AttachInternetGateway",
+        "ec2:DetachInternetGateway", "ec2:CreateRoute", "ec2:DeleteRoute", "ec2:ReplaceRoute",
+        "ec2:AssociateRouteTable", "ec2:DisassociateRouteTable", "ec2:ReplaceRouteTableAssociation",
+        "ec2:DeleteSubnet", "ec2:DeleteRouteTable", "ec2:DeleteInternetGateway", "ec2:DeleteVpc",
+        "ec2:CreateTags", "ec2:DeleteTags"
+      ],
+      "Resource": "arn:aws:ec2:eu-west-3:<AWS_ACCOUNT_ID>:*",
+      "Condition": {"StringEquals": {"aws:ResourceTag/Project": "CloudFusion"}}
+    },
+    {
+      "Sid": "CreateTaggedParisCluster",
+      "Effect": "Allow",
+      "Action": "eks:CreateCluster",
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {"aws:RequestedRegion": "eu-west-3", "aws:RequestTag/Project": "CloudFusion"},
+        "Bool": {"eks:bootstrapClusterCreatorAdminPermissions": "false"}
+      }
+    },
+    {
+      "Sid": "ManageOnlyCloudFusionClusterAndNodeGroup",
+      "Effect": "Allow",
+      "Action": [
+        "eks:DescribeCluster", "eks:DeleteCluster", "eks:UpdateClusterConfig", "eks:UpdateClusterVersion",
+        "eks:DescribeUpdate", "eks:CreateNodegroup", "eks:DescribeNodegroup", "eks:DeleteNodegroup",
+        "eks:UpdateNodegroupConfig", "eks:UpdateNodegroupVersion", "eks:TagResource", "eks:UntagResource", "eks:ListTagsForResource"
+      ],
+      "Resource": [
+        "arn:aws:eks:eu-west-3:<AWS_ACCOUNT_ID>:cluster/cloudfusion-eks",
+        "arn:aws:eks:eu-west-3:<AWS_ACCOUNT_ID>:nodegroup/cloudfusion-eks/cloudfusion-worker/*"
+      ]
+    },
+    {
+      "Sid": "CreateReviewedAccessEntries",
+      "Effect": "Allow",
+      "Action": "eks:CreateAccessEntry",
+      "Resource": "arn:aws:eks:eu-west-3:<AWS_ACCOUNT_ID>:cluster/cloudfusion-eks",
+      "Condition": {"ArnEquals": {"eks:principalArn": ["<ADMIN_ROLE_ARN>", "<DEPLOYER_ROLE_ARN>"]}}
+    },
+    {
+      "Sid": "MaintainCloudFusionAccessEntries",
+      "Effect": "Allow",
+      "Action": [
+        "eks:DescribeAccessEntry", "eks:DeleteAccessEntry", "eks:UpdateAccessEntry",
+        "eks:ListAssociatedAccessPolicies", "eks:DisassociateAccessPolicy",
+        "eks:TagResource", "eks:UntagResource", "eks:ListTagsForResource"
+      ],
+      "Resource": "arn:aws:eks:eu-west-3:<AWS_ACCOUNT_ID>:access-entry/cloudfusion-eks/*"
+    },
+    {
+      "Sid": "AssociateBootstrapAdminPolicy",
+      "Effect": "Allow",
+      "Action": "eks:AssociateAccessPolicy",
+      "Resource": "arn:aws:eks:eu-west-3:<AWS_ACCOUNT_ID>:access-entry/cloudfusion-eks/*",
+      "Condition": {
+        "ArnEquals": {"eks:principalArn": "<ADMIN_ROLE_ARN>", "eks:policyArn": "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"},
+        "StringEquals": {"eks:accessScope": "cluster"}
+      }
+    },
+    {
+      "Sid": "PassOnlyTheProvisionedServiceRoles",
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": ["<CLUSTER_ROLE_ARN>", "<WORKER_ROLE_ARN>"],
+      "Condition": {"StringEquals": {"iam:PassedToService": ["eks.amazonaws.com", "ec2.amazonaws.com"]}}
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+Allow group <INFRA_GROUP> to manage cluster-family in compartment id <CLOUDFUSION_COMPARTMENT_OCID>
+Allow group <INFRA_GROUP> to manage instance-family in compartment id <CLOUDFUSION_COMPARTMENT_OCID>
+Allow group <INFRA_GROUP> to manage virtual-network-family in compartment id <CLOUDFUSION_COMPARTMENT_OCID>
+Allow group <INFRA_GROUP> to inspect compartments in tenancy
+Allow group <INFRA_GROUP> to read buckets in compartment id <STATE_COMPARTMENT_OCID> where target.bucket.name = '<STATE_BUCKET>'
+Allow group <INFRA_GROUP> to manage objects in compartment id <STATE_COMPARTMENT_OCID> where all {target.bucket.name = '<STATE_BUCKET>', any {request.permission = 'OBJECT_INSPECT', request.permission = 'OBJECT_READ', request.permission = 'OBJECT_CREATE', request.permission = 'OBJECT_OVERWRITE', request.permission = 'OBJECT_DELETE'}}
+Allow group <DEPLOY_GROUP> to use clusters in compartment id <CLOUDFUSION_COMPARTMENT_OCID>

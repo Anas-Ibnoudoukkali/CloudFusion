@@ -1,0 +1,24 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ListOnlyStatePaths",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::<STATE_BUCKET>",
+      "Condition": {"StringLike": {"s3:prefix": ["<STATE_KEY>", "<STATE_KEY>.tflock", "env:/"]}}
+    },
+    {
+      "Sid": "ReadAndWriteOneState",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject"],
+      "Resource": "arn:aws:s3:::<STATE_BUCKET>/<STATE_KEY>"
+    },
+    {
+      "Sid": "ManageOnlyTheStateLock",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+      "Resource": "arn:aws:s3:::<STATE_BUCKET>/<STATE_KEY>.tflock"
+    }
+  ]
+}

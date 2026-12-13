@@ -1,6 +1,8 @@
 # CloudFusion Jenkins application pipelines
 
-Two Jenkins jobs run on `cloudfusion-local`. The build job validates an application, tests its built image, and publishes it once. The deploy job consumes that build’s immutable reference. It deploys to the single configured Kind context in LOCAL mode, or to each selected real cloud context in CLOUD mode. The jobs share the existing FastAPI configuration schema, Helm values mapper, namespace and quota generator, and application chart. The repository supplying the application never supplies the Jenkinsfile.
+The build job validates and publishes an application on `cloudfusion-local`. The deploy job consumes that build’s immutable reference. LOCAL mode uses the configured Kind context on `cloudfusion-local`. CLOUD mode uses the selected real contexts on `cloudfusion-cloud-deploy`, a separate agent without Docker socket access. The jobs share the FastAPI configuration schema, Helm values mapper, namespace and quota generator, and application chart. Jenkinsfiles come from the trusted CloudFusion repository.
+
+Use the [cloud deployment agent runbook](../jenkins/cloud-agent/README.md) to build and register the dedicated same-host agent and validate its cloud access before enabling backend cloud evaluations.
 
 ## Operator setup
 
@@ -73,18 +75,34 @@ The deploy job creates the `cloudfusion-ghcr-pull` Secret in each owned namespac
 | `HEALTH_ATTEMPTS` | Build smoke-test attempts, 1–30. Default 12. |
 | `HEALTH_DELAY_SECONDS` | Delay between build smoke-test attempts, 1–10 seconds. Default 2. |
 | `HEALTH_TIMEOUT_SECONDS` | Deadline per build HTTP request, 1–10 seconds. Default 3. |
-| `EXECUTION_MODE` | Deploy job only. `LOCAL` uses one Kind context for evaluation builds. `CLOUD` uses real cloud targets. |
+| `EXECUTION_MODE` | Both jobs. LOCAL deploys to Kind and CLOUD deploys to EKS or OKE. Both modes build and smoke-test one native linux/amd64 image. |
 | `PUBLISH_BUILD_NUMBER` | Deploy job only. Select the build number of `cloudfusion-build-publish` that archived a published result. |
 
 Specify a branch name or a full lowercase Git SHA reachable in the cloned public repository through `branch`. Checkout uses HTTPS without redirects, submodules, or Git credential helpers. Dockerfile and context paths must resolve inside the checkout, including symlink resolution. Workspaces, image tags and test containers are isolated by run. The test uses a Docker-assigned loopback port, CPU and memory limits, a PID cap, dropped capabilities and no privilege escalation. It requires a numeric non-root image user, rejects Dockerfile-declared volumes, and checks for direct HTTP 2xx and a running container. The user application never mounts Docker or Kubernetes credentials.
 
-The build archives `artifacts/build-result.json` only after testing, pushing, and verifying that GHCR reports the same digest as the push. Schema version 1 includes:
+The build archives `artifacts/build-result.json` only after testing, pushing, and verifying that GHCR reports the same digest as the push. LOCAL continues to use schema version 1. Its published result includes:
 
 - `status: "published"`, build number and unique UUID, UTC publishing timestamp, and exact Git commit SHA
 - `application_id`, `operation_kind`, `operation_id`, and `application_config`
 - `image_repository`, `image_tag`, `image_digest`, and `image_reference`
 
 Repositories use `ghcr.io/<owner>/cloudfusion-<application-uuid-hex>`. The tag combines the full commit SHA and build UUID. Downstream deployment uses only the digest, and the deploy job copies the artifact from the fixed source job with Copy Artifact. It revalidates identity, configuration, allowlist, tag and digest before cluster access. Do not expire a GHCR artifact while it is still deployed or needed for rollback.
+
+## Native amd64 cloud builds
+
+Jenkins uses the default Buildx builder on the existing amd64 Docker host. Each build loads one linux/amd64 image and runs the restricted loopback HTTP smoke test once. Use the same amd64 daemon for the build and smoke test. [Docker Buildx build and load](https://docs.docker.com/reference/cli/docker/buildx/build/)
+
+For CLOUD, the job pushes that tested image and verifies the registry tag against the push-reported manifest digest. It then reads the manifest by digest, checks the media type and compares the image config digest to Buildx metadata. A registry read can retry twice. Invalid metadata or a digest mismatch fails validation. The version 2 build artifact records one native linux/amd64 manifest and its config digest. LOCAL retains its version 1 artifact.
+
+Set EXECUTION_MODE=CLOUD on the build and deploy jobs. Use a fresh build after updating Jenkins and the backend. Previously published mixed-architecture artifacts remain in Jenkins history. The active CLOUD validator expects single-platform evidence. To inspect a successful build, copy its image_reference from the archive while signed in to the registry.
+
+```bash
+read -rp 'Published image reference (repository@sha256:...): ' image_ref
+docker buildx imagetools inspect "$image_ref"
+docker buildx imagetools inspect --raw "$image_ref" | jq '{mediaType, config_digest: .config.digest}'
+```
+
+EKS and OKE deploy the same immutable manifest reference. After rollout Jenkins verifies the pinned reference, Pod readiness, the worker's linux/amd64 architecture, and the runtime-reported manifest or config digest. It then runs the existing HTTP check on the target cluster. Deployment results preserve the observed architecture and runtime digests. Keep recording the actual benchmark worker architecture in performance_metrics.cpu_architecture. [Docker image digests](https://docs.docker.com/dhi/explore/security-concepts/digests/)
 
 ## Manual validation from build to deployment
 
@@ -124,7 +142,7 @@ Repositories use `ghcr.io/<owner>/cloudfusion-<application-uuid-hex>`. The tag c
    ```
 
 4. Open the completed build's archived `build-result.json`. Verify the commit and `ghcr.io/…@sha256:…` reference, and grant the separate pull identity read access to the new package if needed.
-5. Run **cloudfusion-deploy → Build with Parameters** using the publish build number and `EXECUTION_MODE=LOCAL`. The version 2 `artifacts/deployment-result.json` contains one `local` result with the context, namespace, digest, health checks and rollback. A CLOUD report contains independent `providers` rows. Historical version 1 build artifacts can still be used for an explicit manual deploy. Historical version 1 deployment artifacts remain available in Jenkins history.
+5. Run **cloudfusion-deploy → Build with Parameters** using the publish build number and `EXECUTION_MODE=LOCAL`. The version 2 `artifacts/deployment-result.json` contains one `local` result with the context, namespace, digest, health checks and rollback. A CLOUD report contains independent `providers` rows. Historical version 1 build artifacts can still be used for an explicit LOCAL deploy. Historical version 1 deployment artifacts remain available in Jenkins history.
 6. Enter the namespace from the artifact and verify it in the local context.
 
    ```bash

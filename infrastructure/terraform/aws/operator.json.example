@@ -1,0 +1,16 @@
+{
+  "backend": {
+    "region": "eu-west-3",
+    "bucket": "<existing private AWS state bucket>",
+    "key": "cloudfusion/eks.tfstate"
+  },
+  "variables": {
+    "kubernetes_version": "1.37",
+    "instance_type": "t3a.medium",
+    "api_endpoint_cidrs": ["<operator public IPv4 /32>", "<cloud deployment agent public IPv4 /32>"],
+    "cluster_role_arn": "<precreated EKS cluster IAM role ARN>",
+    "worker_role_arn": "<precreated EKS worker IAM role ARN>",
+    "cluster_admin_principal_arn": "<precreated Kubernetes administrator IAM role ARN>",
+    "deployment_principal_arn": "<separate Jenkins cloud deployment IAM role ARN>"
+  }
+}

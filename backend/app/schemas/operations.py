@@ -55,6 +55,7 @@ class CompatibilityDetails(BaseModel):
 
 
 class PerformanceMetrics(BaseModel):
+    cpu_architecture: Literal["amd64", "arm64"] | None = None
     average_response_time_ms: float | None = Field(None, ge=0)
     p95_latency_ms: float | None = Field(None, ge=0)
     requests_per_second: float | None = Field(None, ge=0)
@@ -89,6 +90,8 @@ class ProviderPreparation(BaseModel):
     readiness_status: Literal["not_checked", "ready", "failed"]
     health_status: Literal["not_checked", "healthy", "failed"]
     rollback_status: str
+    cpu_architecture: Literal["amd64", "arm64"] | None = None
+    runtime_image_digests: list[str] | None = None
     started_at: datetime | None
     finished_at: datetime | None
 

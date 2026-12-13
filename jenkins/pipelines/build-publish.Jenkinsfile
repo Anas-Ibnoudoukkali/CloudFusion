@@ -20,6 +20,7 @@ pipeline {
         copyArtifactPermission('cloudfusion-deploy')
     }
     parameters {
+        choice(name: 'EXECUTION_MODE', choices: ['LOCAL', 'CLOUD'], description: 'Build and test amd64 for the selected deployment mode')
         string(name: 'CLOUDFUSION_RUN_ID', defaultValue: '', description: 'Optional FastAPI pipeline run UUID for reconciliation')
         string(name: 'APPLICATION_ID', description: 'CloudFusion application UUID')
         choice(name: 'OPERATION_KIND', choices: ['evaluation', 'deployment'], description: 'Type of CloudFusion operation')

@@ -4,5 +4,14 @@
   ],
   "ghcr_owner": "anas-ibnoudoukkali",
   "local_context": "kind-cloudfusion-aws-test",
-  "cloud_targets": {}
+  "cloud_targets": {
+    "AWS": {
+      "context": "cloudfusion-eks",
+      "api_server": "https://EC1492AACE3BE895616DA95DEC2AA1B4.yl4.eu-west-3.eks.amazonaws.com"
+    },
+    "OCI": {
+      "context": "cloudfusion-oke",
+      "api_server": "https://84.8.219.126:6443"
+    }
+  }
 }

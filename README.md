@@ -124,7 +124,7 @@ See the [build, publish, and deployment runbook](docs/jenkins-application-pipeli
 
 ## Jenkins infrastructure CI/CD
 
-See the [infrastructure pipeline runbook](docs/jenkins-infrastructure.md) for Terraform planning, separate approvals, and future AWS and OCI backend setup.
+See the [infrastructure pipeline runbook](docs/jenkins-infrastructure.md) for the EKS and OKE roots, remote state setup, Jenkins approvals, and manual rollout and teardown.
 
 ## Jenkins evaluation preparation
 
@@ -132,4 +132,4 @@ FastAPI dispatches the application jobs and records their progress. Local valida
 
 ## Development status
 
-The containerized web platform supports application registration and Jenkins-backed evaluation preparation. Live workflow validation, benchmarking, and cloud provisioning are upcoming tasks.
+The containerized web platform supports application registration and Jenkins-backed evaluation preparation. The EKS and OKE Terraform roots are ready for operator setup and live validation. Benchmarking is upcoming work.

@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from uuid import UUID
 
 from app.models.status import ExecutionMode, Provider
+from app.services.image_platforms import AMD64, cloud_platforms, runtime_digests
 from app.services.jenkins import JenkinsError
 from app.services.kubernetes_isolation import WorkloadIdentity, namespace_name
 
@@ -30,8 +31,10 @@ def canon_timestamp(value):
         raise JenkinsError("artifact") from None
 
 
-def build_artifact(data, *, application_id, evaluation_id, configuration, number):
-    require(type(data.get("schema_version")) is int and data["schema_version"] == 1)
+def build_artifact(data, *, application_id, evaluation_id, configuration, number, mode=None):
+    cloud = mode == ExecutionMode.CLOUD
+    require(type(data.get("schema_version")) is int and data["schema_version"] == (2 if cloud else 1))
+    require(cloud or (data.get("execution_mode") in (None, "LOCAL") and "platforms" not in data))
     require(data.get("status") == "published" and type(data.get("build_number")) is int
             and data["build_number"] == number)
     require(data.get("application_id") == str(application_id) and data.get("operation_id") == str(evaluation_id)
@@ -54,9 +57,16 @@ def build_artifact(data, *, application_id, evaluation_id, configuration, number
     except ValueError:
         raise JenkinsError("artifact") from None
     require(build_uuid is not None and build_uuid.int != 0 and data.get("image_tag") == f"{commit}-{build_uuid.hex}")
+    evidence = {}
+    if cloud:
+        try:
+            evidence = {"execution_mode": "CLOUD", "platforms": cloud_platforms(data)}
+        except ValueError:
+            raise JenkinsError("artifact") from None
 
     return {
-        "schema_version": 1, "status": "published", "application_id": str(application_id),
+        "schema_version": data["schema_version"], "status": "published", "application_id": str(application_id),
+        **evidence,
         "operation_id": str(evaluation_id), "operation_kind": "evaluation", "build_number": number,
         "build_id": str(build_uuid), "commit_sha": commit, "image_repository": repository,
         "image_digest": digest, "image_reference": image, "published_at": canon_timestamp(data.get("published_at")),
@@ -65,11 +75,11 @@ def build_artifact(data, *, application_id, evaluation_id, configuration, number
 
 FAILURE_STAGES = (
     "namespace", "release ownership", "quota", "image pull credentials", "Helm release",
-    "rollout readiness", "HTTP health",
+    "rollout readiness", "runtime image verification", "HTTP health",
 )
 
 
-def preparation_result(row, identity, digest):
+def preparation_result(row, identity, digest, platforms=None):
     require(isinstance(row, dict))
     namespace = namespace_name(identity)
     require(row.get("application_id") == str(identity.application_id)
@@ -86,11 +96,23 @@ def preparation_result(row, identity, digest):
     require(status != "not_run" or (ready == health == "not_checked" and rollback == "not_needed"))
     error = row.get("error")
     stage = error.get("stage") if isinstance(error, dict) else None
+    evidence = {}
+    if platforms is not None:
+        digests = row.get("runtime_image_digests")
+        require(status != "not_run" or (digests is None and row.get("cpu_architecture") is None))
+        if status == "succeeded" or digests is not None or row.get("cpu_architecture") is not None:
+            expected = runtime_digests(platforms)
+            require(row.get("cpu_architecture") == AMD64 and isinstance(digests, list)
+                    and 0 < len(digests) <= len(expected)
+                    and all(isinstance(value, str) and value in expected for value in digests)
+                    and len(set(digests)) == len(digests))
+            evidence = {"cpu_architecture": AMD64, "runtime_image_digests": digests}
     return {
         "namespace": namespace, "status": status, "readiness_status": ready, "health_status": health,
         "rollback_status": rollback, "failure_stage": stage if stage in FAILURE_STAGES else None,
         "started_at": canon_timestamp(row["started_at"]) if row.get("started_at") is not None else None,
         "finished_at": canon_timestamp(row["finished_at"]) if row.get("finished_at") is not None else None,
+        **evidence,
     }
 
 
@@ -107,6 +129,10 @@ def deployment_artifact(data, *, application_id, evaluation_id, mode, providers,
         result = preparation_result(row, WorkloadIdentity(*identity_args, "local"), published["image_digest"])
         results = {"local": result}
     else:
+        try:
+            platforms = cloud_platforms(published)
+        except ValueError:
+            raise JenkinsError("artifact") from None
         rows = data.get("providers")
         require(isinstance(rows, list) and providers and len(rows) == len(providers) and "local" not in data)
         selected = {provider.value for provider in providers}
@@ -116,7 +142,7 @@ def deployment_artifact(data, *, application_id, evaluation_id, mode, providers,
             provider = row.get("provider")
             require(isinstance(provider, str) and provider in selected and provider not in results)
             results[provider] = preparation_result(
-                row, WorkloadIdentity(*identity_args, Provider(provider)), published["image_digest"],
+                row, WorkloadIdentity(*identity_args, Provider(provider)), published["image_digest"], platforms,
             )
 
     succeeded = sum(row["status"] == "succeeded" for row in results.values())

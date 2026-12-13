@@ -11,7 +11,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
+from app.models.status import ExecutionMode
 from app.schemas.applications import cpu_millicores, memory_mebibytes, safe_path
+from app.services.image_platforms import AMD64, LINUX_AMD64, cloud_platforms
 from pipeline_common import (
     ARTIFACTS, SHA, WORK, Interrupted, PipelineError, Policy, bounded, http_healthy, image_repository,
     image_tag, load_json, process_env, require_digest, run, timestamp, uuid_value,
@@ -20,13 +22,19 @@ from pipeline_common import (
 
 STATE = WORK / "build-state.json"
 LABEL = "cloudfusion.io/build-id"
+MANIFEST_TYPES = {"application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"}
 
 
 def validate():
     policy = Policy.load()
     cfg = validated_config(json.loads(os.environ["APPLICATION_CONFIG"]))
     policy.require_trusted(cfg)
+    try:
+        mode = ExecutionMode(os.environ.get("EXECUTION_MODE", "LOCAL"))
+    except ValueError:
+        raise PipelineError("EXECUTION_MODE must be LOCAL or CLOUD") from None
     state = {
+        "execution_mode": mode.value,
         "application_id": os.environ["APPLICATION_ID"],
         "operation_id": os.environ["OPERATION_ID"],
         "operation_kind": os.environ["OPERATION_KIND"],
@@ -118,16 +126,92 @@ def clone():
 
 def build():
     state = load_json(STATE)
+    cloud = state.get("execution_mode") == "CLOUD"
     cfg = validated_config(state["application_config"])
     source = WORK / "source"
-    tag = tag_ref(state)
     context = checked_path(source, cfg.build_context, directory=True)
     dockerfile = checked_path(source, cfg.dockerfile_path, directory=False)
+    tag = tag_ref(state)
     with TemporaryDirectory(prefix="cloudfusion-build-") as docker_config:
-        run(["docker", "buildx", "build", "--platform", "linux/amd64", "--load", "--provenance=false",
-             "--progress=plain", "--label", f"{LABEL}={state['build_id']}",
-             "--tag", tag, "--file", str(dockerfile), str(context)],
-            timeout=900, env=docker_env(docker_config), stream=True)
+        env = docker_env(docker_config)
+        metadata = Path(docker_config) / "image.json"
+        try:
+            run(["docker", "buildx", "build", "--builder", "default", "--platform", LINUX_AMD64,
+                 "--load", "--provenance=false", "--sbom=false", "--progress=plain",
+                 *(["--metadata-file", str(metadata)] if cloud else []),
+                 "--label", f"{LABEL}={state['build_id']}", "--tag", tag,
+                 "--file", str(dockerfile), str(context)], timeout=900, env=env, stream=True)
+            if cloud:
+                state["built_image"] = {
+                    "config_digest": require_digest(load_json(metadata)["containerimage.config.digest"]),
+                    "image_id": require_digest(run(["docker", "image", "inspect", "--format", "{{.Id}}", tag],
+                                                   env=env).strip()),
+                }
+                write_json(STATE, state)
+        except Interrupted:
+            raise
+        except PipelineError as error:
+            raise PipelineError("Build failed for linux/amd64. Check application and base-image support.") from error
+
+
+def smoke_test(state, cfg, env):
+    tag = tag_ref(state)
+    info = json.loads(run(["docker", "image", "inspect", "--format", "{{json .}}", tag], env=env))
+    if info.get("Os") != "linux" or info.get("Architecture") != AMD64:
+        raise PipelineError("Loaded image does not match linux/amd64")
+    if (info["Config"].get("Labels") or {}).get(LABEL) != state["build_id"]:
+        raise PipelineError("Refusing to test an image without the run ownership label")
+    user = info["Config"].get("User", "").split(":")[0]
+    if not user.isascii() or not user.isdecimal() or int(user) < 1:
+        raise PipelineError("The image must declare a numeric non-root USER for the Helm workload")
+    if info["Config"].get("Volumes"):
+        raise PipelineError("The image declares Docker volumes, which CloudFusion V1 does not support")
+    image_id = require_digest(info["Id"])
+    if state.get("execution_mode") == "CLOUD" and image_id != state["built_image"]["image_id"]:
+        raise PipelineError("The loaded image no longer matches the Buildx result")
+    cpu = cpu_millicores(cfg.resources.cpu_limit)
+    memory = memory_mebibytes(cfg.resources.memory_limit)
+    healthy = False
+    try:
+        run(["docker", "run", "--detach", "--name", container_name(state), "--pull=never",
+             "--platform", LINUX_AMD64,
+             "--label", f"{LABEL}={state['build_id']}", "--publish", f"127.0.0.1::{cfg.port}",
+             "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=128",
+             "--cpus", f"{cpu // 1000}.{cpu % 1000:03}", "--memory", f"{memory}m", image_id], env=env)
+        container_id = owned_test_container(state, env)
+        if not container_id:
+            raise PipelineError("The test container did not start")
+        binding = run(["docker", "port", container_id, f"{cfg.port}/tcp"], env=env).strip()
+        match = re.fullmatch(r"127\.0\.0\.1:([0-9]+)", binding)
+        if not match:
+            raise PipelineError("The test container did not get a loopback port")
+        for attempt in range(state["attempts"]):
+            running = run(["docker", "container", "inspect", "--format", "{{.State.Running}}", container_id],
+                          env=env).strip()
+            if running != "true":
+                raise PipelineError("The test container exited before validation")
+            if http_healthy(int(match[1]), cfg.health_check_endpoint, state["timeout"]):
+                if run(["docker", "container", "inspect", "--format", "{{.State.Running}}", container_id],
+                       env=env).strip() != "true":
+                    raise PipelineError("The test container exited during validation")
+                healthy = True
+                break
+            if attempt + 1 < state["attempts"]:
+                time.sleep(state["delay"])
+        if not healthy:
+            raise PipelineError("Application HTTP health check did not return 2xx")
+    finally:
+        if not healthy:
+            try:
+                container_id = owned_test_container(state, env)
+                if container_id:
+                    logs = run(["docker", "logs", "--tail", "80", container_id], env=env, merge_output=True)
+                    print(logs[-8000:], flush=True)
+            except PipelineError:
+                print("Test container diagnostics unavailable", file=sys.stderr)
+        remove_container(state, env)
+
+    return image_id
 
 
 def test_application():
@@ -135,93 +219,87 @@ def test_application():
     cfg = validated_config(state["application_config"])
     with TemporaryDirectory(prefix="cloudfusion-test-") as docker_config:
         env = docker_env(docker_config)
-        tag = tag_ref(state)
-        info = json.loads(run(["docker", "image", "inspect", "--format", "{{json .}}", tag], env=env))
-        if (info["Config"].get("Labels") or {}).get(LABEL) != state["build_id"]:
-            raise PipelineError("Refusing to test an image without the run ownership label")
-        user = info["Config"].get("User", "").split(":")[0]
-        if not user.isascii() or not user.isdecimal() or int(user) < 1:
-            raise PipelineError("The image must declare a numeric non-root USER for the Helm workload")
-        if info["Config"].get("Volumes"):
-            raise PipelineError("The image declares Docker volumes, which CloudFusion V1 does not support")
-        image_id = require_digest(info["Id"])
-        cpu = cpu_millicores(cfg.resources.cpu_limit)
-        memory = memory_mebibytes(cfg.resources.memory_limit)
-        healthy = False
-        try:
-            run(["docker", "run", "--detach", "--name", container_name(state), "--pull=never",
-                 "--label", f"{LABEL}={state['build_id']}", "--publish", f"127.0.0.1::{cfg.port}",
-                 "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=128",
-                 "--cpus", f"{cpu // 1000}.{cpu % 1000:03}", "--memory", f"{memory}m", image_id], env=env)
-            container_id = owned_test_container(state, env)
-            if not container_id:
-                raise PipelineError("The test container did not start")
-            binding = run(["docker", "port", container_id, f"{cfg.port}/tcp"], env=env).strip()
-            match = re.fullmatch(r"127\.0\.0\.1:([0-9]+)", binding)
-            if not match:
-                raise PipelineError("The test container did not get a loopback port")
-            for attempt in range(state["attempts"]):
-                running = run(["docker", "container", "inspect", "--format", "{{.State.Running}}", container_id],
-                              env=env).strip()
-                if running != "true":
-                    raise PipelineError("The test container exited before validation")
-                if http_healthy(int(match[1]), cfg.health_check_endpoint, state["timeout"]):
-                    if run(["docker", "container", "inspect", "--format", "{{.State.Running}}", container_id],
-                           env=env).strip() != "true":
-                        raise PipelineError("The test container exited during validation")
-                    healthy = True
-                    break
-                if attempt + 1 < state["attempts"]:
-                    time.sleep(state["delay"])
-            if not healthy:
-                raise PipelineError("Application HTTP health check did not return 2xx")
-        finally:
-            if not healthy:
-                try:
-                    container_id = owned_test_container(state, env)
-                    if container_id:
-                        logs = run(["docker", "logs", "--tail", "80", container_id], env=env, merge_output=True)
-                        print(logs[-8000:], flush=True)
-                except PipelineError:
-                    print("Test container diagnostics unavailable", file=sys.stderr)
-            remove_container(state, env)
+        if run(["docker", "info", "--format", "{{.Architecture}}"], env=env).strip() not in ("x86_64", AMD64):
+            raise PipelineError("Smoke tests require an amd64 Docker host for native amd64 validation")
+        state["validated_image_id"] = smoke_test(state, cfg, env)
 
-    state["validated_image_id"] = image_id
+    print("linux/amd64 native HTTP smoke test passed", flush=True)
     write_json(STATE, state)
+
+
+def registry_inspect(ref, env, *, raw=False):
+    options = ["--raw"] if raw else ["--format", "{{json .Manifest}}"]
+    for attempt in range(3):
+        try:
+            output = run(["docker", "buildx", "imagetools", "inspect", *options, ref], timeout=20, env=env)
+            break
+        except Interrupted:
+            raise
+        except PipelineError:
+            if attempt == 2:
+                raise PipelineError("GHCR manifest inspection failed after three attempts") from None
+            time.sleep(2 ** attempt)
+    # Malformed manifests and digest mismatches are validation failures, not retryable reads.
+    document = json.loads(output)
+    if not isinstance(document, dict):
+        raise PipelineError("GHCR returned invalid manifest metadata")
+    return document
+
+
+def push_validated(tag, image_id, env):
+    current = run(["docker", "image", "inspect", "--format", "{{.Id}}", tag], env=env).strip()
+    if current != image_id:
+        raise PipelineError("The image tag no longer points to the validated image")
+    pushed = run(["docker", "push", tag], timeout=300, env=env)
+    pushed_digest = re.search(r"\bdigest: (sha256:[0-9a-f]{64})\b", pushed)
+    if not pushed_digest:
+        raise PipelineError("Docker push did not report a manifest digest")
+    if registry_inspect(tag, env).get("digest") != pushed_digest[1]:
+        raise PipelineError("The registry digest does not match the pushed manifest")
+    return pushed_digest[1]
+
+
+def verify_cloud_manifest(state, digest, config_digest, env):
+    manifest = registry_inspect(f"{state['image_repository']}@{digest}", env, raw=True)
+    config = manifest.get("config")
+    if (manifest.get("mediaType") not in MANIFEST_TYPES or not isinstance(config, dict)
+            or config.get("digest") != config_digest):
+        raise PipelineError("Registry manifest for linux/amd64 does not reference the tested image config")
+    evidence = {
+        "schema_version": 2, "execution_mode": "CLOUD",
+        "platforms": {LINUX_AMD64: {"manifest_digest": digest, "config_digest": config_digest,
+                                   "smoke_test": "native"}},
+    }
+    cloud_platforms({**evidence, "image_digest": digest})
+    return evidence
 
 
 def publish():
     state = load_json(STATE)
+    cloud = state.get("execution_mode") == "CLOUD"
     validated_id = require_digest(state.get("validated_image_id"))
-    tag = tag_ref(state)
+    if cloud:
+        built = state.get("built_image") or {}
+        config_digest = require_digest(built.get("config_digest"))
+        if built.get("image_id") != validated_id:
+            raise PipelineError("The native smoke test did not validate the Buildx image")
     username = os.environ.pop("CF_GHCR_USER", "")
     password = os.environ.pop("CF_GHCR_TOKEN", "")
     if not username or not password:
         raise PipelineError("Missing GHCR publishing credential")
     with TemporaryDirectory(prefix="cloudfusion-ghcr-") as docker_config:
         env = docker_env(docker_config)
-        # Prevent auto-selection of any host credential helper.
         write_json(Path(docker_config) / "config.json", {"auths": {"ghcr.io": {}}})
-        current = run(["docker", "image", "inspect", "--format", "{{.Id}}", tag], env=env).strip()
-        if current != validated_id:
-            raise PipelineError("The image tag no longer points to the validated image")
         run(["docker", "login", "ghcr.io", "--username", username, "--password-stdin"],
             input=password + "\n", env=env)
-        pushed = run(["docker", "push", tag], timeout=300, env=env)
-        pushed_digest = re.search(r"\bdigest: (sha256:[0-9a-f]{64})\b", pushed)
-        if not pushed_digest:
-            raise PipelineError("Docker push did not report a manifest digest")
-        remote = json.loads(run(["docker", "buildx", "imagetools", "inspect", "--format",
-                                 "{{json .Manifest}}", tag], timeout=60, env=env))
-        digest = require_digest(remote.get("digest"))
-        if digest != pushed_digest[1]:
-            raise PipelineError("The registry digest does not match the pushed manifest")
+        digest = push_validated(tag_ref(state), validated_id, env)
+        evidence = verify_cloud_manifest(state, digest, config_digest, env) if cloud else {"schema_version": 1}
 
     result_keys = ("application_id", "operation_id", "operation_kind", "application_config",
                    "build_id", "build_number", "commit_sha", "image_repository")
     write_json(ARTIFACTS / "build-result.json", {
         **{key: state[key] for key in result_keys},
-        "schema_version": 1,
+        **evidence,
         "status": "published",
         "image_tag": image_tag(state["commit_sha"], state["build_id"]),
         "image_digest": digest,
@@ -237,12 +315,13 @@ def cleanup():
     with TemporaryDirectory(prefix="cloudfusion-cleanup-") as docker_config:
         env = docker_env(docker_config)
         remove_container(state, env)
-        if "commit_sha" in state:
-            tag = tag_ref(state)
-            owned = run(["docker", "image", "ls", "-q", "--filter", f"reference={tag}",
-                         "--filter", f"label={LABEL}={state['build_id']}"], env=env).strip()
-            if owned:
-                run(["docker", "image", "rm", "--no-prune", tag], env=env)
+        if "commit_sha" not in state:
+            return
+        tag = tag_ref(state)
+        owned = run(["docker", "image", "ls", "-q", "--filter", f"reference={tag}",
+                     "--filter", f"label={LABEL}={state['build_id']}"], env=env).strip()
+        if owned:
+            run(["docker", "image", "rm", "--no-prune", tag], env=env)
 
 
 def interrupted(*_):

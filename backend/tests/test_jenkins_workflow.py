@@ -81,8 +81,15 @@ class Scenario:
     def archive(self, build_number=7):
         build_id = uuid4()
         repository = f"ghcr.io/example/cloudfusion-{self.application_id.hex}"
-        config = json.loads(self.client.trigger.call_args_list[0].args[1]["APPLICATION_CONFIG"])
-        return {"schema_version": 1, "status": "published", "application_id": str(self.application_id),
+        params = self.client.trigger.call_args_list[0].args[1]
+        config = json.loads(params["APPLICATION_CONFIG"])
+        evidence = {"schema_version": 1}
+        if params["EXECUTION_MODE"] == "CLOUD":
+            evidence = {"schema_version": 2, "execution_mode": "CLOUD", "platforms": {
+                "linux/amd64": {"manifest_digest": DIGEST, "config_digest": "sha256:" + "2" * 64,
+                                "smoke_test": "native"},
+            }}
+        return {**evidence, "status": "published", "application_id": str(self.application_id),
                 "operation_id": str(self.evaluation_id), "operation_kind": "evaluation",
                 "build_number": build_number, "application_config": config, "image_repository": repository,
                 "build_id": str(build_id), "commit_sha": COMMIT, "image_digest": DIGEST,
@@ -103,6 +110,9 @@ class Scenario:
                 "health_status": "failed" if provider == fail else "healthy", "rollback_status": "not_needed",
                 "started_at": TIME, "finished_at": TIME, "error": "secret-from-controller",
             })
+            if archive["schema_version"] == 2:
+                rows[-1].update(cpu_architecture="amd64",
+                                runtime_image_digests=[archive["platforms"]["linux/amd64"]["manifest_digest"]])
         return {"schema_version": 2, "execution_mode": "CLOUD", "status": "partial" if fail else "succeeded", "publish_build_number": 7,
                 "image_reference": archive["image_reference"], "providers": rows, "started_at": TIME,
                 "finished_at": TIME}
@@ -298,6 +308,53 @@ def test_historical_evaluation_keeps_its_provider_history(scenario):
     assert report["providers"] == ["AWS", "OCI"]
     assert [row["provider"] for row in report["results"]] == ["AWS", "OCI"]
     assert not scenario.worker.tick()
+
+
+def test_historical_cloud_report_preserves_recorded_oci_architecture(scenario):
+    with scenario.sessions.begin() as session:
+        historical = Evaluation(
+            application_id=scenario.application_id,
+            configuration_snapshot=ApplicationConfig.model_validate(scenario.payload).model_dump(mode="json"),
+            execution_mode=ExecutionMode.CLOUD,
+            status=EvaluationStatus.INFRASTRUCTURE_READY,
+            image_digest=DIGEST,
+            results=[EvaluationResult(
+                provider=Provider.OCI,
+                preparation={"namespace": "app-historical-oci", "status": "succeeded",
+                             "readiness_status": "ready", "health_status": "healthy", "rollback_status": "not_needed",
+                             "cpu_architecture": "arm64", "runtime_image_digests": [DIGEST],
+                             "started_at": TIME, "finished_at": TIME},
+                performance_metrics={"cpu_architecture": "arm64"},
+            )],
+        )
+        session.add(historical)
+        session.flush()
+        scenario.evaluation_id = historical.id
+
+    report = EvaluationReport.model_validate(scenario.get_evaluation()).model_dump(mode="json")
+    assert report["execution_mode"] == "CLOUD"
+    result, = report["results"]
+    assert result["provider"] == "OCI"
+    assert result["preparation"]["cpu_architecture"] == "arm64"
+    assert result["performance_metrics"]["cpu_architecture"] == "arm64"
+
+
+def test_cloud_result_rejects_unverified_runtime_digest(scenario):
+    scenario.start([Provider.OCI])
+    archive = scenario.publish()
+    scenario.client.trigger.return_value = 124
+    scenario.tick()
+    scenario.client.queue.return_value = Execution(124, 8)
+    scenario.client.build.return_value = Build(8, "SUCCESS", 1001)
+    report = scenario.provider_report(archive)
+    report["providers"][0]["runtime_image_digests"] = ["sha256:" + "3" * 64]
+    scenario.client.artifact.return_value = report
+
+    scenario.tick()
+
+    evaluation = scenario.get_evaluation()
+    assert evaluation.status == EvaluationStatus.FAILED
+    assert evaluation.results[0].preparation is None
 
 
 def test_ambiguous_dispatch_recovers_after_restart_and_temporary_outage(scenario):

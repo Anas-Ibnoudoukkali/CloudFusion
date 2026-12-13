@@ -68,6 +68,7 @@ export interface Evaluation {
 export type CompatibilityStatus = 'PENDING' | 'PASSED' | 'FAILED'
 
 export interface PerformanceMetrics {
+  cpu_architecture?: 'amd64' | 'arm64' | null
   average_response_time_ms: number | null
   p95_latency_ms: number | null
   requests_per_second: number | null
@@ -96,6 +97,8 @@ export interface EvaluationResult {
     readiness_status: 'not_checked' | 'ready' | 'failed'
     health_status: 'not_checked' | 'healthy' | 'failed'
     rollback_status: string
+    cpu_architecture?: 'amd64' | 'arm64' | null
+    runtime_image_digests?: string[] | null
     started_at: string | null
     finished_at: string | null
   } | null

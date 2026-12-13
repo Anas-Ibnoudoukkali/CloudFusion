@@ -1,0 +1,18 @@
+{
+  "backend": {
+    "region": "af-casablanca-1",
+    "bucket": "cloudfusion-tfstate",
+    "namespace": "<Object Storage namespace>",
+    "key": "cloudfusion/oke.tfstate"
+  },
+  "variables": {
+    "compartment_id": "<existing CloudFusion compartment OCID>",
+    "api_endpoint_cidrs": ["<operator public IPv4 /32>", "<cloud deployment agent public IPv4 /32>"],
+    "kubernetes_version": "v1.37.1",
+    "availability_domain": "<tenancy-specific Casablanca availability domain>",
+    "worker_shape": "VM.Standard.E5.Flex",
+    "worker_ocpus": 1,
+    "worker_memory_gib": 4,
+    "worker_image_id": "<Casablanca x86_64 Oracle Linux 9.8 OKE worker image OCID>"
+  }
+}

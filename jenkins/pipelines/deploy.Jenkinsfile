@@ -3,7 +3,7 @@ def inRun(Closure body) {
 }
 
 pipeline {
-    agent { label 'cloudfusion-local' }
+    agent { label "${params.EXECUTION_MODE == 'CLOUD' ? 'cloudfusion-cloud-deploy' : 'cloudfusion-local'}" }
     options {
         skipDefaultCheckout()
         disableConcurrentBuilds()

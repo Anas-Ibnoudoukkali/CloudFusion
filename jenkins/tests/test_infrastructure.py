@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 import subprocess
 from pathlib import Path
 from unittest.mock import Mock
@@ -12,6 +13,7 @@ AWS = {"region": "us-east-1", "bucket": "test-bucket", "key": "demo/terraform.tf
        "use_lockfile": True, "encrypt": True}
 OCI = {"region": "us-ashburn-1", "namespace": "test-namespace",
        "bucket": "test-bucket", "key": "demo/terraform.tfstate"}
+S3_DEFAULTS = {"use_lockfile": True, "encrypt": True}
 
 
 @pytest.fixture
@@ -20,7 +22,7 @@ def repository(tmp_path):
         "AWS": {"root": "infrastructure/terraform/aws", "backend": "s3"},
         "OCI": {"root": "infrastructure/terraform/oci", "backend": "oci"},
     })
-    for provider, config in (("AWS", AWS), ("OCI", OCI)):
+    for provider, config in (("AWS", S3_DEFAULTS), ("OCI", {})):
         root = tmp_path / infra.TERRAFORM_TREE / provider.lower()
         root.mkdir(parents=True)
         (root / "main.tf").touch()
@@ -39,7 +41,8 @@ def test_rejects_invalid_parameters(provider, action):
 def test_provider_roots_and_remote_backend(repository, provider, config):
     root = infra.target_root(repository, provider)
     assert root == repository / infra.TERRAFORM_TREE / provider.lower()
-    assert infra.backend_config(root, provider) == config
+    location = {key: value for key, value in config.items() if key not in S3_DEFAULTS}
+    assert infra.backend_config(root, provider, location) == config
 
 
 @pytest.mark.parametrize("value", ["../terraform/aws", "/etc", "infrastructure/terraform/../aws"])
@@ -73,9 +76,77 @@ def test_clear_missing_configuration_and_lock_errors(repository):
 @pytest.mark.parametrize("patch", [{"use_lockfile": False}, {"encrypt": False}, {"secret_key": "fake"}, {"bucket": ""}])
 def test_requires_explicit_locked_s3_backend(repository, patch):
     root = infra.target_root(repository, "AWS")
-    infra.write_json(root / "backend.tf.json", {"terraform": {"backend": {"s3": {**AWS, **patch}}}})
+    location = {key: value for key, value in AWS.items() if key not in S3_DEFAULTS}
+    with pytest.raises(infra.InfraError, match="remote state"):
+        infra.backend_config(root, "AWS", location | patch)
+    infra.write_json(root / "backend.tf.json", {"terraform": {"backend": {"s3": S3_DEFAULTS | patch}}})
+    with pytest.raises(infra.InfraError, match="backend defaults"):
+        infra.backend_config(root, "AWS", location)
+
+
+@pytest.mark.parametrize("provider,backend", [("AWS", AWS), ("OCI", OCI)])
+def test_prepare_stages_only_bound_inputs_and_preserves_backend_guards(repository, provider, backend):
+    root = infra.target_root(repository, provider)
+    (root / "danger.auto.tfvars").write_text('unbound = "ignored"')
+    binding = repository / "jenkins-inputs.json"
+    variables = dict.fromkeys(infra.INPUTS[provider], "test-input")
+    variables["api_endpoint_cidrs"] = ["192.0.2.10/32"]
+    location = {key: value for key, value in backend.items() if key not in S3_DEFAULTS}
+    infra.write_json(binding, {"backend": location, "variables": variables})
+    private = infra.prepare(repository, provider, "apply", "a" * 40, binding)
+    try:
+        assert infra.checked_private(str(private)) == private
+        staged_root = private / root.relative_to(repository)
+        assert not (staged_root / "danger.auto.tfvars").exists()
+        assert infra.read_json(staged_root / "backend.tf.json")["terraform"]["backend"] == {infra.BACKENDS[provider]: backend}
+        assert infra.read_json(private / "operator.tfvars.json") == variables
+        assert infra.read_json(private / "run.json")["backend"] == backend
+    finally:
+        infra.clean(private, {})
+
+
+@pytest.mark.parametrize("patch", [{"access_key": "blocked"}, {"api_endpoint_cidrs": "wrong type"}])
+def test_operator_config_rejects_unknown_or_invalid_variables(tmp_path, patch):
+    inputs = dict.fromkeys(infra.INPUTS["AWS"], "test-input")
+    inputs["api_endpoint_cidrs"] = ["192.0.2.10/32"]
+    file = tmp_path / "inputs.json"
+    infra.write_json(file, {"backend": {}, "variables": inputs | patch})
     with pytest.raises(infra.InfraError):
-        infra.backend_config(root, "AWS")
+        infra.operator_config(file, "AWS")
+
+
+@pytest.mark.parametrize("sizing", [{"worker_ocpus": True}, {"worker_memory_gib": "4"}, {"worker_ocpus": 0}])
+def test_oci_operator_config_rejects_invalid_worker_sizing(tmp_path, sizing):
+    template = infra.REPO / infra.TERRAFORM_TREE / "oci/operator.json.example"
+    config = infra.read_json(template)
+    config["variables"].update(sizing)
+    path = tmp_path / "inputs.json"
+    infra.write_json(path, config)
+    with pytest.raises(infra.InfraError, match="positive whole numbers"):
+        infra.operator_config(path, "OCI")
+
+
+def test_oci_operator_config_uses_e5_and_rejects_stale_ampere_shape(tmp_path):
+    template = infra.REPO / infra.TERRAFORM_TREE / "oci/operator.json.example"
+    _, variables = infra.operator_config(template, "OCI")
+    assert (variables["worker_shape"], variables["worker_ocpus"], variables["worker_memory_gib"]) == (
+        "VM.Standard.E5.Flex", 1, 4,
+    )
+    stale = infra.read_json(template)
+    stale["variables"]["worker_shape"] = "VM.Standard.A1.Flex"
+    path = tmp_path / "inputs.json"
+    infra.write_json(path, stale)
+    with pytest.raises(infra.InfraError, match="VM.Standard.E5.Flex"):
+        infra.operator_config(path, "OCI")
+
+
+@pytest.mark.parametrize("provider", ["AWS", "OCI"])
+def test_operator_template_matches_the_provider_root(provider):
+    root = infra.REPO / infra.TERRAFORM_TREE / provider.lower()
+    location, variables = infra.operator_config(root / "operator.json.example", provider)
+    assert set(variables) == set(re.findall(r'variable "([a-z_]+)"', (root / "variables.tf").read_text()))
+    assert set(location) == ({"bucket", "key", "region", "namespace"} if provider == "OCI"
+                             else {"bucket", "key", "region"})
 
 
 def test_credential_env_ignores_ambient_terraform_overrides(tmp_path):
@@ -99,6 +170,7 @@ def test_plan_command_uses_lock_and_destroy_uses_saved_plan():
     assert "-destroy" not in normal["plan"] and "-destroy" in destroy["plan"]
     for workflow in (normal, destroy):
         assert "-lock-timeout=60s" in workflow["plan"]
+        assert "-var-file=/tmp/test/operator.tfvars.json" in workflow["plan"]
         assert workflow["execute"][2] == "apply" and workflow["execute"][-1] == str(saved)
         assert "-auto-approve" not in workflow["execute"]
 
@@ -188,9 +260,19 @@ def test_mocked_workflow_archives_only_sanitized_summary(monkeypatch, repository
 def test_jenkins_has_distinct_operator_gates():
     pipeline = (infra.REPO / "jenkins/pipelines/infrastructure.Jenkinsfile").read_text()
     assert "disableConcurrentBuilds()" in pipeline
+    assert "agent { label 'cloudfusion-infra' }" in pipeline
+    assert "cloudfusion-local" not in pipeline
     assert "submitter: 'cloudfusion-infra-apply'" in pipeline
     assert "submitter: 'cloudfusion-infra-destroy'" in pipeline
     assert pipeline.index("stage('Confirm destroy')") < pipeline.index("infraStep('execute')")
+
+
+def test_cloud_deploy_and_local_build_use_separate_agents():
+    deploy = (infra.REPO / "jenkins/pipelines/deploy.Jenkinsfile").read_text()
+    build = (infra.REPO / "jenkins/pipelines/build-publish.Jenkinsfile").read_text()
+    assert "params.EXECUTION_MODE == 'CLOUD' ? 'cloudfusion-cloud-deploy' : 'cloudfusion-local'" in deploy
+    assert "agent { label 'cloudfusion-local' }" in build
+    assert infra.read_json(infra.REPO / "jenkins/policy.json")["cloud_targets"] == {}
 
 
 def test_cleanup_keeps_recovery_state_but_discards_plan_and_backend_cache(monkeypatch, tmp_path):

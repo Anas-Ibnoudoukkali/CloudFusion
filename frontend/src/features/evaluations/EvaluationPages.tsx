@@ -225,6 +225,7 @@ export function EvaluationDetailPage() {
             {row ? <>
               <DataList items={[
                 ['Namespace', row.preparation?.namespace],
+                ['Worker architecture', row.preparation?.cpu_architecture],
                 ['Readiness', row.preparation && humanize(row.preparation.readiness_status)],
                 ['HTTP health', row.preparation && humanize(row.preparation.health_status)],
                 ['Rollback', row.preparation && humanize(row.preparation.rollback_status)],

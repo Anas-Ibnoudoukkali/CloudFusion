@@ -16,6 +16,11 @@ function RecordedMetrics({ report, records }: { report: EvaluationReport; record
         {providers.map(provider => <td key={provider}>{records[provider]
           ? <Status value={records[provider].compatibility_status} />
           : <span className="missing-metric">{measurementState(report, provider)}</span>}</td>)}
+      </tr>
+      <tr><th scope="row">Benchmark CPU architecture</th>
+        {providers.map(provider => <td key={provider}>
+          {records[provider]?.performance_metrics?.cpu_architecture ?? '—'}
+        </td>)}
       </tr></tbody>
       {measurementGroups.map(group => <tbody key={group.title}>
         <tr className="report-table-group"><th colSpan={3} scope="rowgroup">{group.title}</th></tr>

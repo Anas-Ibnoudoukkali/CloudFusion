@@ -25,11 +25,11 @@ def withInfraCredentials(Closure body) {
 }
 
 pipeline {
-    agent { label 'cloudfusion-local' }
+    agent { label 'cloudfusion-infra' }
     options {
         skipDefaultCheckout()
         disableConcurrentBuilds()
-        timeout(time: 65, unit: 'MINUTES')
+        timeout(time: 100, unit: 'MINUTES')
     }
     parameters {
         choice(name: 'TARGET_PROVIDER', choices: ['AWS', 'OCI'], description: 'Operator-mapped Terraform root')
@@ -42,8 +42,12 @@ pipeline {
                     inRun {
                         deleteDir()
                         def revision = checkout(scm).GIT_COMMIT
-                        withEnv(["CF_INFRA_REVISION=${revision}"]) {
-                            env.CF_INFRA_DIR = infraStep('prepare', true).trim()
+                        def inputId = [AWS: 'cloudfusion-aws-inputs', OCI: 'cloudfusion-oci-inputs'][params.TARGET_PROVIDER]
+                        if (!inputId) { error('Unsupported infrastructure provider') }
+                        withCredentials([file(credentialsId: inputId, variable: 'CF_INFRA_INPUTS')]) {
+                            withEnv(["CF_INFRA_REVISION=${revision}"]) {
+                                env.CF_INFRA_DIR = infraStep('prepare', true).trim()
+                            }
                         }
                     }
                 }

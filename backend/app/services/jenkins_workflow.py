@@ -121,6 +121,7 @@ class JenkinsWorker:
             parameters.update(
                 APPLICATION_ID=str(claim.application_id), OPERATION_ID=str(claim.evaluation_id),
                 OPERATION_KIND="evaluation", APPLICATION_CONFIG=json.dumps(claim.configuration, separators=(",", ":")),
+                EXECUTION_MODE=claim.mode.value,
             )
         elif claim.published:
             parameters["PUBLISH_BUILD_NUMBER"] = str(claim.published["build_number"])
@@ -171,7 +172,8 @@ class JenkinsWorker:
                 data = self.client.artifact(job, build.number)
                 identity = {"application_id": claim.application_id, "evaluation_id": claim.evaluation_id}
                 if claim.phase == JenkinsPhase.BUILD:
-                    artifact = build_artifact(data, configuration=claim.configuration, number=build.number, **identity)
+                    artifact = build_artifact(data, configuration=claim.configuration, number=build.number,
+                                              mode=claim.mode, **identity)
                 elif claim.published:
                     artifact = deployment_artifact(
                         data, mode=claim.mode, providers=claim.providers, published=claim.published,

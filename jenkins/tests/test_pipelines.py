@@ -54,6 +54,14 @@ def payload(policy):
     }
 
 
+@pytest.fixture
+def cloud_payload(payload):
+    return {**payload, "schema_version": 2, "execution_mode": "CLOUD", "platforms": {
+        "linux/amd64": {"manifest_digest": DIGEST, "config_digest": "sha256:" + "2" * 64,
+                        "smoke_test": "native"},
+    }}
+
+
 @pytest.mark.parametrize("url", [
     "https://github.com.evil.test/team/demo",
     "https://github.com/team/repo.git?filter=x",
@@ -157,12 +165,12 @@ def test_publish_verifies_registry_digest_and_keeps_auth_out_of_artifacts(monkey
     monkeypatch.setenv("CF_GHCR_USER", "test-user")
     monkeypatch.setenv("CF_GHCR_TOKEN", "fake-publish-secret")
     runner = Mock(side_effect=[
-        DIGEST, "", f"uniquetag: digest: {DIGEST} size: 123",
+        "", DIGEST, f"uniquetag: digest: {DIGEST} size: 123",
         json.dumps({"digest": DIGEST}),
     ])
     monkeypatch.setattr(build, "run", runner)
     build.publish()
-    login = runner.call_args_list[1]
+    login = runner.call_args_list[0]
     assert login.args[0][-1] == "--password-stdin"
     assert login.kwargs["input"] == "fake-publish-secret\n"
     assert "CF_GHCR_TOKEN" not in login.kwargs["env"]
@@ -217,7 +225,7 @@ def test_rollback_checks_namespace_uid_and_release_attempt(monkeypatch):
     assert helm.call_args.args[:2] == ("uninstall", deploy.RELEASE)
 
 
-def test_partial_failure_keeps_both_results_and_reuses_exact_digest(monkeypatch, tmp_path, policy, payload):
+def test_partial_failure_keeps_both_results_and_reuses_exact_digest(monkeypatch, tmp_path, policy, cloud_payload):
     monkeypatch.chdir(tmp_path)
     secret = tmp_path / "pull-config.json"
     secret.write_text(json.dumps({"auths": {"ghcr.io": {"auth": base64.b64encode(b"test:read-only").decode()}}}))
@@ -235,14 +243,18 @@ def test_partial_failure_keeps_both_results_and_reuses_exact_digest(monkeypatch,
         return cluster
 
     monkeypatch.setattr(deploy, "Cluster", fake_cluster)
+    verification = Mock(return_value=[DIGEST])
+    monkeypatch.setattr(deploy, "verify_cloud_runtime", verification)
     preflight = Mock()
     monkeypatch.setattr(deploy, "check_context", preflight)
-    assert deploy.deploy_all(payload, policy, 7, str(secret), "CLOUD") == "partial"
+    assert deploy.deploy_all(cloud_payload, policy, 7, str(secret), "CLOUD") == "partial"
+    assert verification.call_count == 2
     assert preflight.call_count == 2
     report = json.loads(Path("artifacts/deployment-result.json").read_text())
     assert [row["status"] for row in report["providers"]] == ["succeeded", "failed"]
     assert report["providers"][1]["error"]["stage"] == "HTTP health"
     assert report["providers"][1]["rollback_status"] == "new_release_removed"
+    assert all(row["cpu_architecture"] == "amd64" for row in report["providers"])
     assert all(row["image_digest"] == DIGEST for row in report["providers"])
     assert len({row["namespace"] for row in report["providers"]}) == 2
     for cluster in clusters.values():
@@ -251,12 +263,12 @@ def test_partial_failure_keeps_both_results_and_reuses_exact_digest(monkeypatch,
         assert cluster.ensure_quota.call_args.args[0]["spec"]["hard"]["pods"] == "2"
 
 
-def test_missing_pull_credential_fails_before_cluster_access(monkeypatch, tmp_path, policy, payload):
+def test_missing_pull_credential_fails_before_cluster_access(monkeypatch, tmp_path, policy, cloud_payload):
     monkeypatch.chdir(tmp_path)
     cluster = Mock()
     monkeypatch.setattr(deploy, "Cluster", cluster)
     with pytest.raises(PipelineError, match="read-only GHCR image-pull"):
-        deploy.deploy_all(payload, policy, 7, "missing-config", "CLOUD")
+        deploy.deploy_all(cloud_payload, policy, 7, "missing-config", "CLOUD")
     cluster.assert_not_called()
     result = json.loads(Path("artifacts/deployment-result.json").read_text())
     assert result["status"] == "failed"
@@ -311,21 +323,21 @@ def test_local_deploy_calls_one_target_and_has_no_provider_rows(monkeypatch, tmp
         cluster.rollback.assert_not_called()
 
 
-def test_cloud_requires_all_requested_targets_and_never_uses_local(monkeypatch, tmp_path, policy, payload):
+def test_cloud_requires_all_requested_targets_and_never_uses_local(monkeypatch, tmp_path, policy, cloud_payload):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(deploy, "pull_config", Mock())
     monkeypatch.setattr(deploy, "check_context", Mock())
     monkeypatch.setattr(deploy, "Cluster", Mock())
     policy.cloud_targets.pop(Provider.OCI)
     with pytest.raises(PipelineError, match="Cloud infrastructure is not configured or ready"):
-        deploy.deploy_all(payload, policy, 7, "unused", "CLOUD")
+        deploy.deploy_all(cloud_payload, policy, 7, "unused", "CLOUD")
     deploy.Cluster.assert_not_called()
     deploy.check_context.assert_not_called()
     report = json.loads(Path("artifacts/deployment-result.json").read_text())
     assert report["error_code"] == "cloud_unavailable"
     assert {row["status"] for row in report["providers"]} == {"not_run"}
     with pytest.raises(PipelineError, match="EXECUTION_MODE"):
-        deploy.deploy_all(payload, policy, 7, "unused", "SIMULATED")
+        deploy.deploy_all(cloud_payload, policy, 7, "unused", "SIMULATED")
 
 
 @pytest.mark.parametrize(("name", "server", "skip_tls"), [
@@ -347,9 +359,10 @@ def test_test_container_exit_blocks_publication_and_cleans_exact_container(monke
     monkeypatch.chdir(tmp_path)
     write_json(build.STATE, {**payload, "attempts": 2, "delay": 1, "timeout": 2})
     container = "c" * 64
-    info = {"Id": DIGEST, "Config": {"Labels": {build.LABEL: BUILD}, "User": "101"}}
+    info = {"Id": DIGEST, "Os": "linux", "Architecture": "amd64",
+            "Config": {"Labels": {build.LABEL: BUILD}, "User": "101"}}
     runner = Mock(side_effect=[
-        json.dumps(info), container, container, "127.0.0.1:41000", "false",
+        "x86_64", json.dumps(info), container, container, "127.0.0.1:41000", "false",
         container, "startup failure", container, "",
     ])
     monkeypatch.setattr(build, "run", runner)
@@ -365,10 +378,134 @@ def test_registry_mismatch_never_writes_a_publish_artifact(monkeypatch, tmp_path
     monkeypatch.setenv("CF_GHCR_USER", "local-user")
     monkeypatch.setenv("CF_GHCR_TOKEN", "fake-publish-secret")
     runner = Mock(side_effect=[
-        DIGEST, "", f"unique: digest: {DIGEST}", json.dumps({"digest": "sha256:" + "c" * 64}),
+        "", DIGEST, f"unique: digest: {DIGEST}", json.dumps({"digest": "sha256:" + "c" * 64}),
     ])
     monkeypatch.setattr(build, "run", runner)
     with pytest.raises(PipelineError, match="does not match"):
         build.publish()
     assert not Path("artifacts/build-result.json").exists()
     assert not Path(runner.call_args.kwargs["env"]["DOCKER_CONFIG"]).exists()
+
+
+@pytest.mark.parametrize("mode", ["LOCAL", "CLOUD"])
+def test_build_loads_one_native_amd64_image(monkeypatch, tmp_path, payload, mode):
+    monkeypatch.chdir(tmp_path)
+    (build.WORK / "source").mkdir(parents=True)
+    (build.WORK / "source" / "Dockerfile").write_text("FROM scratch")
+
+    def docker(command, **_kwargs):
+        if "--metadata-file" in command:
+            write_json(Path(command[command.index("--metadata-file") + 1]), {"containerimage.config.digest": DIGEST})
+        return DIGEST
+
+    runner = Mock(side_effect=docker)
+    monkeypatch.setattr(build, "run", runner)
+    write_json(build.STATE, {**payload, "execution_mode": mode})
+    build.build()
+    commands = [call.args[0] for call in runner.call_args_list if "buildx" in call.args[0]]
+    assert len(commands) == 1
+    command = commands[0]
+    assert command[command.index("--platform") + 1] == "linux/amd64"
+    assert "--load" in command
+    assert command[command.index("--tag") + 1] == build.tag_ref(payload)
+
+
+@pytest.mark.parametrize("mode", ["LOCAL", "CLOUD"])
+def test_only_one_native_smoke_test(monkeypatch, tmp_path, payload, mode):
+    monkeypatch.chdir(tmp_path)
+    write_json(build.STATE, {**payload, "execution_mode": mode})
+    monkeypatch.setattr(build, "run", Mock(return_value="x86_64"))
+    smoke = Mock(return_value=DIGEST)
+    monkeypatch.setattr(build, "smoke_test", smoke)
+
+    build.test_application()
+
+    smoke.assert_called_once()
+    assert json.loads(build.STATE.read_text())["validated_image_id"] == DIGEST
+
+
+@pytest.mark.parametrize("mismatch", [None, "config", "index", "untested"])
+def test_cloud_publication_requires_the_tested_single_platform_manifest(monkeypatch, tmp_path, cloud_payload, mismatch):
+    monkeypatch.chdir(tmp_path)
+    entries = cloud_payload["platforms"]
+    config_digest = entries["linux/amd64"]["config_digest"]
+    loaded_id = "sha256:" + "5" * 64
+    write_json(build.STATE, {**cloud_payload, "validated_image_id": loaded_id,
+                            "built_image": {"config_digest": config_digest,
+                                            "image_id": DIGEST if mismatch == "untested" else loaded_id}})
+    monkeypatch.setenv("CF_GHCR_USER", "test-user")
+    monkeypatch.setenv("CF_GHCR_TOKEN", "fake-secret")
+    manifest_type = ("application/vnd.oci.image.index.v1+json" if mismatch == "index"
+                     else "application/vnd.oci.image.manifest.v1+json")
+    registry_config = "sha256:" + "4" * 64 if mismatch == "config" else config_digest
+    runner = Mock(side_effect=["", loaded_id, f"digest: {DIGEST}", json.dumps({"digest": DIGEST}),
+                              json.dumps({"mediaType": manifest_type, "config": {"digest": registry_config}})])
+    monkeypatch.setattr(build, "run", runner)
+    artifact = Path("artifacts/build-result.json")
+    if mismatch == "untested":
+        with pytest.raises(PipelineError, match="smoke test"):
+            build.publish()
+        runner.assert_not_called()
+    elif mismatch:
+        with pytest.raises(PipelineError, match="tested image config"):
+            build.publish()
+    else:
+        build.publish()
+        report = json.loads(artifact.read_text())
+        assert report["schema_version"] == 2 and report["platforms"] == entries
+        assert report["image_reference"] == cloud_payload["image_reference"]
+    assert artifact.exists() == (mismatch is None)
+    if mismatch != "untested":
+        assert runner.call_args_list[2].args[0] == ["docker", "push", build.tag_ref(cloud_payload)]
+        assert runner.call_args.args[0][-1] == cloud_payload["image_reference"]
+
+
+def test_registry_reads_retry_boundedly(monkeypatch):
+    sleep = Mock()
+    monkeypatch.setattr(build.time, "sleep", sleep)
+    command = Mock(side_effect=[PipelineError("temporary"), PipelineError("temporary"), '{"digest": "value"}'])
+    monkeypatch.setattr(build, "run", command)
+    assert build.registry_inspect("ref", {}) == {"digest": "value"}
+    assert [attempt.args[0] for attempt in sleep.call_args_list] == [1, 2]
+    command.reset_mock(side_effect=True)
+    command.side_effect = PipelineError("unavailable")
+    with pytest.raises(PipelineError, match="three attempts"):
+        build.registry_inspect("ref", {})
+    assert command.call_count == 3
+
+
+@pytest.mark.parametrize(("representation", "node_arch", "valid"), [
+    ("manifest_digest", "amd64", True), ("config_digest", "amd64", True),
+    ("unverified", "amd64", False), ("manifest_digest", "arm64", False),
+])
+def test_runtime_verification_accepts_only_the_verified_worker_platform(cloud_payload, representation, node_arch, valid):
+    platform = cloud_payload["platforms"]["linux/amd64"]
+    digest = "sha256:" + "3" * 64 if representation == "unverified" else platform[representation]
+    image = cloud_payload["image_reference"]
+    runtime_id = (f"containerd://{digest}" if representation == "config_digest"
+                  else f"docker-pullable://{cloud_payload['image_repository']}@{digest}")
+    pod = {"metadata": {}, "spec": {"nodeName": "worker", "containers": [{"name": "http", "image": image}]},
+           "status": {"containerStatuses": [{"name": "http", "ready": True, "imageID": runtime_id}]}}
+    cluster = Mock()
+    cluster.kube.side_effect = [
+        json.dumps({"items": [pod, {"metadata": {"deletionTimestamp": "old"}}]}),
+        json.dumps({"status": {"nodeInfo": {"operatingSystem": "linux", "architecture": node_arch}}}),
+    ]
+    if valid:
+        assert deploy.verify_cloud_runtime(cluster, cloud_payload, 1) == [digest]
+    else:
+        with pytest.raises(PipelineError, match="linux/amd64"):
+            deploy.verify_cloud_runtime(cluster, cloud_payload, 1)
+
+
+def test_cloud_rejects_legacy_single_platform_build(payload, policy):
+    with pytest.raises(PipelineError, match="linux/amd64"):
+        deploy.validate_artifact(payload, policy, 7, "CLOUD")
+
+
+def test_cloud_rejects_previous_multi_platform_artifact(cloud_payload, policy):
+    cloud_payload["platforms"]["linux/arm64"] = {
+        "manifest_digest": "sha256:" + "3" * 64, "config_digest": "sha256:" + "4" * 64, "smoke_test": "emulated",
+    }
+    with pytest.raises(PipelineError, match="single-platform"):
+        deploy.validate_artifact(cloud_payload, policy, 7, "CLOUD")
