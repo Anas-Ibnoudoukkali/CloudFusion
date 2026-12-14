@@ -111,8 +111,9 @@ class Scenario:
                 "started_at": TIME, "finished_at": TIME, "error": "secret-from-controller",
             })
             if archive["schema_version"] == 2:
+                digest_kind = "manifest_digest" if provider == "AWS" else "config_digest"
                 rows[-1].update(cpu_architecture="amd64",
-                                runtime_image_digests=[archive["platforms"]["linux/amd64"]["manifest_digest"]])
+                                runtime_image_digests=[archive["platforms"]["linux/amd64"][digest_kind]])
         return {"schema_version": 2, "execution_mode": "CLOUD", "status": "partial" if fail else "succeeded", "publish_build_number": 7,
                 "image_reference": archive["image_reference"], "providers": rows, "started_at": TIME,
                 "finished_at": TIME}
@@ -172,7 +173,8 @@ def test_build_to_deploy_persists_independent_results(scenario, failed):
     )
     scenario.client.queue.return_value = Execution(124, 8)
     scenario.client.build.return_value = Build(8, "FAILURE" if failed else "SUCCESS", 1001)
-    scenario.client.artifact.return_value = scenario.provider_report(archive, fail=failed)
+    artifact = scenario.provider_report(archive, fail=failed)
+    scenario.client.artifact.return_value = artifact
     scenario.tick()
     evaluation = scenario.get_evaluation()
     assert evaluation.status == (EvaluationStatus.PARTIAL if failed else EvaluationStatus.INFRASTRUCTURE_READY)
@@ -183,6 +185,15 @@ def test_build_to_deploy_persists_independent_results(scenario, failed):
     ]
     assert all(item.compatibility_status == "PENDING" and item.estimated_cost is None for item in evaluation.results)
     assert all("error" not in item.preparation for item in evaluation.results)
+    report = EvaluationReport.model_validate(evaluation).model_dump(mode="json")
+    assert report["execution_mode"] == "CLOUD"
+    assert report["image_digest"] == archive["image_digest"]
+    assert report["local_preparation"] is None
+    for result, row in zip(report["results"], artifact["providers"], strict=True):
+        assert result["provider"] == row["provider"]
+        for key in ("namespace", "status", "cpu_architecture", "runtime_image_digests", "readiness_status", "health_status"):
+            assert result["preparation"][key] == row[key]
+        assert result["performance_metrics"] is None
     assert scenario.get_run(JenkinsPhase.PREPARATION).validated_artifact
     assert scenario.get_run().id == run.id
     assert scenario.client.trigger.call_count == 2

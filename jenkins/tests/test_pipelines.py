@@ -5,7 +5,7 @@ import json
 import sys
 import tarfile
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 from uuid import UUID
 
 import pytest
@@ -253,7 +253,10 @@ def test_partial_failure_keeps_both_results_and_reuses_exact_digest(monkeypatch,
     monkeypatch.setattr(deploy, "check_context", preflight)
     assert deploy.deploy_all(cloud_payload, policy, 7, str(secret), "CLOUD") == "partial"
     assert verification.call_count == 2
-    assert preflight.call_count == 2
+    assert preflight.call_args_list == [
+        call("eks-demo", "https://eks.example.test"),
+        call("oke-demo", "https://10.0.5.12:6443"),
+    ]
     report = json.loads(Path("artifacts/deployment-result.json").read_text())
     assert [row["status"] for row in report["providers"]] == ["succeeded", "failed"]
     assert report["providers"][1]["error"]["stage"] == "HTTP health"

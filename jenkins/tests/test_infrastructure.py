@@ -8,6 +8,8 @@ from unittest.mock import Mock
 import pytest
 
 import infrastructure as infra
+from app.models.status import Provider
+from pipeline_common import Policy
 
 AWS = {"region": "us-east-1", "bucket": "test-bucket", "key": "demo/terraform.tfstate",
        "use_lockfile": True, "encrypt": True}
@@ -270,9 +272,16 @@ def test_jenkins_has_distinct_operator_gates():
 def test_cloud_deploy_and_local_build_use_separate_agents():
     deploy = (infra.REPO / "jenkins/pipelines/deploy.Jenkinsfile").read_text()
     build = (infra.REPO / "jenkins/pipelines/build-publish.Jenkinsfile").read_text()
-    assert "params.EXECUTION_MODE == 'CLOUD' ? 'cloudfusion-cloud-deploy' : 'cloudfusion-local'" in deploy
+    assert '''agent { label "${params.EXECUTION_MODE == 'CLOUD' ? 'cloudfusion-cloud-deploy' : 'cloudfusion-local'}" }''' in deploy
     assert "agent { label 'cloudfusion-local' }" in build
-    assert infra.read_json(infra.REPO / "jenkins/policy.json")["cloud_targets"] == {}
+    assert "cloudfusion-cloud-deploy" not in build
+    assert "credentialsId: 'ghcr-credentials'" in build and "ghcr-credentials" not in deploy
+    assert "credentialsId: 'ghcr-pull-dockerconfig'" in deploy and "ghcr-pull-dockerconfig" not in build
+
+    # Load the operator policy through the deployment validator so both targets
+    # must have distinct non-Kind contexts and pinned HTTPS API endpoints.
+    policy = Policy.load(infra.REPO / "jenkins/policy.json")
+    assert set(policy.cloud_targets) == {Provider.AWS, Provider.OCI}
 
 
 def test_cleanup_keeps_recovery_state_but_discards_plan_and_backend_cache(monkeypatch, tmp_path):

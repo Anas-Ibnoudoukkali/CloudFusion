@@ -1,6 +1,7 @@
 import { screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { expect, it } from 'vitest'
+import type { EvaluationReport } from '../src/api/contracts'
 import { application, applicationId, config, digest, evaluation, evaluationId, renderApp, stubApi } from './fixtures'
 
 it('renders the empty dashboard and navigates through the workspace', async () => {
@@ -51,26 +52,38 @@ it('renders the actual pending stage and leaves other stages unconfirmed', async
   expect(screen.getByRole('link', { name: 'Open comparison report' })).toHaveAttribute('href', `/reports/${evaluationId}`)
 })
 
-it('loads persisted preparation outcomes and keeps benchmark results pending after refresh', async () => {
-  const ready = { ...evaluation, status: 'INFRASTRUCTURE_READY', providers: ['AWS'] }
+it('loads both cloud preparation results from the backend report after refresh', async () => {
+  const ready: EvaluationReport = {
+    ...evaluation, status: 'INFRASTRUCTURE_READY', image_digest: digest, local_preparation: null,
+    results: evaluation.providers.map(provider => ({
+      provider, compatibility_status: 'PENDING', compatibility_details: null,
+      performance_metrics: null, resource_metrics: null, infrastructure_details: null,
+      estimated_cost: null, pricing_assumptions: null, errors: null, created_at: evaluation.created_at,
+      preparation: {
+        namespace: `cf-evaluation-${provider.toLowerCase()}-example`, status: 'succeeded',
+        readiness_status: 'ready', health_status: 'healthy', rollback_status: 'not_needed', cpu_architecture: 'amd64',
+        runtime_image_digests: [provider === 'AWS' ? digest : `sha256:${'b'.repeat(64)}`],
+        started_at: evaluation.created_at, finished_at: evaluation.created_at,
+      },
+    })),
+  }
   stubApi({
     [`/evaluations/${evaluationId}`]: ready,
-    [`/evaluations/${evaluationId}/report`]: { ...ready, results: [{
-      provider: 'AWS', compatibility_status: 'PENDING', performance_metrics: null,
-      preparation: { namespace: 'cf-evaluation-aws-example', status: 'succeeded', readiness_status: 'ready',
-        health_status: 'healthy', rollback_status: 'not_needed' },
-    }] },
+    [`/evaluations/${evaluationId}/report`]: ready,
     '/pipeline-runs': [{ id: 'run-12345', evaluation_id: evaluationId, pipeline_type: 'EVALUATION',
       jenkins_phase: 'PREPARATION', status: 'COMPLETED', jenkins_build_number: 22, created_at: evaluation.created_at }],
   })
   const view = renderApp(`/evaluations/${evaluationId}`)
   expect(await screen.findByText('cf-evaluation-aws-example')).toBeVisible()
-  expect(screen.getByText('Healthy')).toBeVisible()
+  expect(screen.getByText('cf-evaluation-oci-example')).toBeVisible()
+  expect(screen.getAllByText('Healthy')).toHaveLength(2)
+  expect(screen.getAllByText('amd64')).toHaveLength(2)
   expect(screen.getByText(/benchmark and cost results are pending/i)).toBeVisible()
   expect(await screen.findByText('#22')).toBeVisible()
   view.unmount()
   renderApp(`/evaluations/${evaluationId}`)
   expect(await screen.findByText('cf-evaluation-aws-example')).toBeVisible()
+  expect(screen.getByText('cf-evaluation-oci-example')).toBeVisible()
 })
 
 it('submits local validation without sending configured cloud providers', async () => {
