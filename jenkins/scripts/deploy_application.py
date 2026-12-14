@@ -21,7 +21,7 @@ from app.services.kubernetes_isolation import (
     WorkloadIdentity, namespace_manifest, namespace_name, resource_quota_manifest,
 )
 from pipeline_common import (
-    ARTIFACTS, ROOT, Interrupted, PipelineError, Policy, bounded, http_healthy, image_repository, image_tag,
+    ARTIFACTS, ROOT, CommandFailure, Interrupted, PipelineError, Policy, bounded, http_healthy, image_repository, image_tag,
     load_json, process_env, require_digest, run, timestamp, validated_config, workload_ids, write_json,
 )
 
@@ -318,20 +318,67 @@ def deploy_provider(cluster, identity, config, data, auth, result):
             raise
 
 
+class PreflightError(PipelineError):
+    def __init__(self, check, category, attempts=None):
+        suffix = f", attempts={attempts}" if attempts is not None else ""
+        super().__init__(f"{check} failed ({category}){suffix}")
+
+
+def check_cloud_readiness(context):
+    argv = ["kubectl", "--context", context, "--request-timeout=45s", "get", "--raw", "/readyz"]
+    transient = {"timeout", "connectivity", "api_unavailable"}
+    for attempt in range(1, 4):
+        try:
+            readiness = run(argv, timeout=60)
+        except CommandFailure as error:
+            if error.category not in transient or attempt == 3:
+                raise PreflightError("API readiness", error.category, attempt) from None
+            time.sleep(attempt)
+            continue
+        if readiness.strip() != "ok":
+            raise PreflightError("API readiness", "not_ready", attempt)
+        return
+
+
 def check_context(context, api_server=None):
     argv = ["kubectl", "--context", context, "--request-timeout=10s"]
-    entries = json.loads(run([*argv, "config", "view", "--minify", "-o", "json"], timeout=12))["clusters"]
-    if len(entries) != 1:
-        raise PipelineError("Expected exactly one kubeconfig cluster for the configured context")
-    entry = entries[0]
-    cluster = entry["cluster"]
-    kind = entry["name"].lower().startswith("kind-")
-    if cluster.get("insecure-skip-tls-verify") or (api_server is None and not kind):
-        raise PipelineError("The local context must be Kind, and target contexts must verify TLS")
-    if api_server is not None and (kind or cluster["server"].rstrip("/") != api_server):
-        raise PipelineError("Kubeconfig does not match the pinned cloud API server")
-    if run([*argv, "get", "--raw", "/readyz"], timeout=12).strip() != "ok":
+    try:
+        entries = json.loads(run([*argv, "config", "view", "--minify", "-o", "json"], timeout=12))["clusters"]
+        if not isinstance(entries, list) or len(entries) != 1:
+            raise ValueError
+        entry = entries[0]
+        cluster = entry["cluster"]
+        kind = entry["name"].lower().startswith("kind-")
+        insecure = cluster.get("insecure-skip-tls-verify")
+        server = cluster["server"].rstrip("/") if api_server is not None else None
+    except CommandFailure as error:
+        raise PreflightError("kubeconfig lookup", error.category) from None
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise PreflightError("kubeconfig lookup", "invalid_kubeconfig") from None
+
+    if insecure:
+        raise PreflightError("TLS verification", "insecure_kubeconfig")
+    if api_server is not None:
+        if kind or server != api_server:
+            raise PreflightError("endpoint pinning", "endpoint_mismatch")
+        check_cloud_readiness(context)
+    elif not kind or run([*argv, "get", "--raw", "/readyz"], timeout=12).strip() != "ok":
         raise PipelineError("The Kubernetes API server is not ready")
+
+
+def cloud_preflight(policy, providers):
+    targets = []
+    for provider in providers:
+        target = policy.cloud_targets.get(provider)
+        if target is None:
+            raise PipelineError(f"{provider.value} cloud preflight target configuration failed (target_missing)")
+        targets.append((target.context, target.api_server))
+    for provider, (context, api_server) in zip(providers, targets, strict=True):
+        try:
+            check_context(context, api_server)
+        except PreflightError as error:
+            raise PipelineError(f"{provider.value} cloud preflight {error}") from None
+    return targets
 
 
 def deploy_all(data, policy, build_number, credential_path, mode):
@@ -362,16 +409,16 @@ def deploy_all(data, policy, build_number, credential_path, mode):
         try:
             if local:
                 targets = [(policy.local_context, None)]
+                check_context(*targets[0])
             else:
-                targets = [(policy.cloud_targets[p].context, policy.cloud_targets[p].api_server) for p in scope]
-            for context, api_server in targets:
-                check_context(context, api_server)
+                targets = cloud_preflight(policy, scope)
         except Interrupted:
             raise
-        except (PipelineError, ValueError, KeyError, OSError, TypeError):
+        except PipelineError:
             report["error_code"] = "local_unavailable" if local else "cloud_unavailable"
-            message = "Local Kind context is not ready" if local else "Cloud infrastructure is not configured or ready"
-            raise PipelineError(message) from None
+            if local:
+                raise PipelineError("Local Kind context is not ready") from None
+            raise
         for identity, (context, _), result in zip(identities, targets, results, strict=True):
             result["context"] = context
             result["started_at"] = timestamp()

@@ -2,6 +2,7 @@ import base64
 import hashlib
 import io
 import json
+import subprocess
 import sys
 import tarfile
 from pathlib import Path
@@ -336,7 +337,7 @@ def test_cloud_requires_all_requested_targets_and_never_uses_local(monkeypatch, 
     monkeypatch.setattr(deploy, "check_context", Mock())
     monkeypatch.setattr(deploy, "Cluster", Mock())
     policy.cloud_targets.pop(Provider.OCI)
-    with pytest.raises(PipelineError, match="Cloud infrastructure is not configured or ready"):
+    with pytest.raises(PipelineError, match=r"OCI cloud preflight target configuration failed \(target_missing\)"):
         deploy.deploy_all(cloud_payload, policy, 7, "unused", "CLOUD")
     deploy.Cluster.assert_not_called()
     deploy.check_context.assert_not_called()
@@ -347,19 +348,106 @@ def test_cloud_requires_all_requested_targets_and_never_uses_local(monkeypatch, 
         deploy.deploy_all(cloud_payload, policy, 7, "unused", "SIMULATED")
 
 
-@pytest.mark.parametrize(("name", "server", "skip_tls"), [
-    ("kind-aliased", "https://eks.example.test", False),
-    ("eks-demo", "https://127.0.0.1:6443", False),
-    ("eks-demo", "https://eks.example.test", True),
+@pytest.mark.parametrize(("name", "server", "skip_tls", "message"), [
+    ("kind-aliased", "https://eks.example.test", False, "endpoint_mismatch"),
+    ("eks-demo", "https://127.0.0.1:6443", False, "endpoint_mismatch"),
+    ("eks-demo", "https://eks.example.test", True, "insecure_kubeconfig"),
 ])
-def test_cloud_preflight_rejects_kind_wrong_endpoint_and_disabled_tls(monkeypatch, name, server, skip_tls):
+def test_cloud_preflight_rejects_kind_wrong_endpoint_and_disabled_tls(monkeypatch, name, server, skip_tls, message):
     runner = Mock(return_value=json.dumps({"clusters": [
         {"name": name, "cluster": {"server": server, "insecure-skip-tls-verify": skip_tls}},
     ]}))
     monkeypatch.setattr(deploy, "run", runner)
-    with pytest.raises(PipelineError):
+    with pytest.raises(PipelineError, match=message):
         deploy.check_context("eks-demo", "https://eks.example.test")
     assert runner.call_count == 1
+
+
+def kubeconfig_result(context, endpoint):
+    return subprocess.CompletedProcess([], 0, json.dumps({"clusters": [
+        {"name": context, "cluster": {"server": endpoint}},
+    ]}), "")
+
+
+@pytest.mark.parametrize("failures", [[], [
+    subprocess.TimeoutExpired("kubectl", 60, stderr=b"private output"),
+    subprocess.CompletedProcess([], 1, "", "Unable to connect to the server: connection reset by peer"),
+]], ids=["ready-first-attempt", "recovers-after-timeout-and-reset"])
+def test_cloud_readiness_success_uses_bounded_requests(monkeypatch, failures):
+    runner = Mock(side_effect=[kubeconfig_result("eks-demo", "https://eks.example.test/"), *failures,
+                               subprocess.CompletedProcess([], 0, "ok\n", "")])
+    sleep = Mock()
+    monkeypatch.setattr(subprocess, "run", runner)
+    monkeypatch.setattr(deploy.time, "sleep", sleep)
+
+    deploy.check_context("eks-demo", "https://eks.example.test")
+
+    assert runner.call_args_list[0].kwargs["timeout"] == 12
+    attempts = runner.call_args_list[1:]
+    assert len(attempts) == 1 + len(failures)
+    for attempt in attempts:
+        assert attempt.args[0] == ["kubectl", "--context", "eks-demo", "--request-timeout=45s", "get", "--raw", "/readyz"]
+        assert attempt.kwargs["timeout"] == 60
+    assert sleep.call_args_list == [call(seconds) for seconds in range(1, len(failures) + 1)]
+
+
+def test_cloud_preflight_exhaustion_records_sanitized_provider_failure(monkeypatch, tmp_path, policy, cloud_payload):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(deploy, "pull_config", Mock(return_value="test"))
+    cluster = Mock()
+    sleep = Mock()
+    monkeypatch.setattr(deploy, "Cluster", cluster)
+    monkeypatch.setattr(deploy.time, "sleep", sleep)
+    timeout = subprocess.CompletedProcess(
+        [], 1, "", "Get https://private-endpoint/readyz?token=private: context deadline exceeded",
+    )
+    runner = Mock(side_effect=[kubeconfig_result("eks-demo", "https://eks.example.test"), *([timeout] * 3)])
+    monkeypatch.setattr(subprocess, "run", runner)
+
+    with pytest.raises(PipelineError, match=r"AWS cloud preflight API readiness failed \(timeout\), attempts=3") as error:
+        deploy.deploy_all(cloud_payload, policy, 7, "unused", "CLOUD")
+
+    assert runner.call_count == 4
+    assert sleep.call_args_list == [call(1), call(2)]
+    cluster.assert_not_called()
+    result = json.loads(Path("artifacts/deployment-result.json").read_text())
+    assert result["status"] == "failed" and result["error_code"] == "cloud_unavailable"
+    assert result["error"] == str(error.value)
+    assert "private" not in result["error"]
+    assert all(row["status"] == "not_run" for row in result["providers"])
+
+
+@pytest.mark.parametrize(("stderr", "category"), [
+    ("Error from server (Forbidden)", "authorization"),
+    ("Error from server (Unauthorized)", "authentication"),
+    ("Unable to connect to the server: x509: certificate signed by unknown authority", "tls"),
+    ("Unexpected stderr from kubectl", "command_failed"),
+])
+def test_cloud_readiness_refuses_to_retry_nontransient_failures(monkeypatch, stderr, category):
+    runner = Mock(side_effect=[kubeconfig_result("oke-demo", "https://10.0.5.12:6443"),
+                               subprocess.CompletedProcess([], 1, "", stderr)])
+    sleep = Mock()
+    monkeypatch.setattr(subprocess, "run", runner)
+    monkeypatch.setattr(deploy.time, "sleep", sleep)
+    with pytest.raises(PipelineError, match=rf"API readiness failed \({category}\), attempts=1") as error:
+        deploy.check_context("oke-demo", "https://10.0.5.12:6443")
+    assert stderr not in str(error.value)
+    assert runner.call_count == 2
+    sleep.assert_not_called()
+
+
+def test_local_readiness_keeps_original_timeout_and_single_attempt(monkeypatch):
+    runner = Mock(side_effect=[kubeconfig_result("kind-demo", "https://127.0.0.1:6443"),
+                               subprocess.TimeoutExpired("kubectl", 12)])
+    sleep = Mock()
+    monkeypatch.setattr(subprocess, "run", runner)
+    monkeypatch.setattr(deploy.time, "sleep", sleep)
+    with pytest.raises(PipelineError):
+        deploy.check_context("kind-demo")
+    assert runner.call_count == 2
+    assert runner.call_args.args[0] == ["kubectl", "--context", "kind-demo", "--request-timeout=10s", "get", "--raw", "/readyz"]
+    assert runner.call_args.kwargs["timeout"] == 12
+    sleep.assert_not_called()
 
 
 def test_test_container_exit_blocks_publication_and_cleans_exact_container(monkeypatch, tmp_path, payload):

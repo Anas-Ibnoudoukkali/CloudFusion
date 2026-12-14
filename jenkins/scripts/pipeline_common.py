@@ -36,6 +36,30 @@ class Interrupted(PipelineError):
     pass
 
 
+class CommandFailure(PipelineError):
+    def __init__(self, message, category):
+        super().__init__(message)
+        self.category = category
+
+
+def kube_failure_category(stderr):
+    # Classify locally. The raw output may contain API addresses or exec credential details.
+    message = (stderr or "").lower()
+    categories = {
+        "tls": ("x509:", "tls: handshake failure", "certificate signed by", "certificate verify failed"),
+        "authorization": ("forbidden", "not authorized to", "accessdenied"),
+        "authentication": ("unauthorized", "provide credentials", "getting credentials:", "exec: executable"),
+        "timeout": ("context deadline exceeded", "i/o timeout", "timed out", "timeout awaiting response headers",
+                    "tls handshake timeout", "client.timeout exceeded"),
+        "connectivity": ("connection refused", "connection reset", "no route to host", "network is unreachable",
+                         "temporary failure in name resolution", "no such host", "unexpected eof", ": eof"),
+        "api_unavailable": ("serviceunavailable", "toomanyrequests", "gatewaytimeout", "bad gateway",
+                            "server is currently unable to handle the request"),
+    }
+    return next((category for category, markers in categories.items() if any(marker in message for marker in markers)),
+                "command_failed")
+
+
 def run(argv, *, timeout=30, input=None, env=None, stream=False, merge_output=False):
     """Never put subprocess output or command arguments in raised errors."""
     output = None if stream else subprocess.PIPE
@@ -45,10 +69,15 @@ def run(argv, *, timeout=30, input=None, env=None, stream=False, merge_output=Fa
             stdout=output, stderr=subprocess.STDOUT if merge_output else output,
             timeout=timeout, check=False,
         )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise PipelineError(f"{argv[0]} could not complete within its execution bounds") from error
+    except subprocess.TimeoutExpired:
+        raise CommandFailure(f"{argv[0]} could not complete within its execution bounds", "timeout") from None
+    except OSError:
+        raise CommandFailure(f"{argv[0]} could not complete within its execution bounds", "command_unavailable") from None
+    except UnicodeError:
+        raise CommandFailure(f"{argv[0]} returned invalid text output", "invalid_output") from None
     if result.returncode != 0:
-        raise PipelineError(f"{' '.join(argv[:2])} failed (exit {result.returncode})")
+        category = kube_failure_category(result.stderr) if argv[0] == "kubectl" else "command_failed"
+        raise CommandFailure(f"{' '.join(argv[:2])} failed (exit {result.returncode})", category)
     return result.stdout if not stream else ""
 
 
